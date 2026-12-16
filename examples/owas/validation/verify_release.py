@@ -20,7 +20,7 @@ from typing import Protocol
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from examples.owas.validation.owas_paths import OwasPaths
+from examples.owas.validation.owas_paths import OwasPaths, resolve_sta
 from examples.owas.validation.release_reference import Measurement, Point, Sweep, Values, expected
 
 
@@ -63,7 +63,7 @@ def fixture(netlist: Path, work: Path) -> list[str]:
     Parameters
     ----------
     netlist : Path
-        OWAS eFPGA top-level Verilog.
+        Plain or gzipped OWAS eFPGA top-level Verilog.
     work : Path
         Directory for the bare wrapper and the one with clock sink registers.
 
@@ -72,7 +72,8 @@ def fixture(netlist: Path, work: Path) -> list[str]:
     list of str
         Forwarded clocks in sink register order.
     """
-    src = netlist.read_text().split("endmodule", 1)[0]
+    with gzip.open(netlist, "rt") if netlist.suffix == ".gz" else netlist.open() as stream:
+        src = stream.read().split("endmodule", 1)[0]
     decl = re.findall(r"^\s*(input|output)\s+(\[\d+:\d+\]\s+)?(\w+);", src, re.MULTILINE)
     names = {p for _, _, p in decl}
     clocks = sorted(p for p in names if p.endswith("_FAB_USER_CLK"))
@@ -128,30 +129,30 @@ class Readback:
         Root containing the timing views and saved measurement records.
     work : Path
         Directory outside the release for scripts, wrappers and reports.
+    sta : str or None, optional
+        Explicit OpenSTA executable path or command name.
     """
 
-    def __init__(self, release: Path, work: Path) -> None:
+    def __init__(self, release: Path, work: Path, sta: str | None = None) -> None:
         """Load project inputs and measurement references for the wrappers.
 
         Parameters
         ----------
         release, work : Path
             Resolved release and output directories.
+        sta : str or None, optional
+            OpenSTA override for the wrapper jobs.
         """
         require(not work.is_relative_to(release), "Keep readback results outside the release")
         self.root, self.work = release, work
         self.work.mkdir(parents=True, exist_ok=True)
-        project = json.loads((OwasPaths.example / "owas_project.json").read_text())
-        self.sta = (OwasPaths.example / project["sta"]).resolve()
-        clocks = fixture(OwasPaths.example / project["fabric"]["source"]["top_netlist"], self.work)
-        self.clocks = " ".join(clocks)
-        self.standard: dict[str, Path] = {}
+        project = OwasPaths()
+        self.sta = resolve_sta(sta)
+        self.clocks = " ".join(fixture(project.netlist, self.work))
+        self.standard = project.standard
+        self.alias = project.alias
         self.model: dict[str, Measurement] = {}
-        self.alias: dict[str, str] = {}
         for corner in Sweep.corners:
-            cfg = project["corners"][corner]
-            self.standard[corner] = (OwasPaths.example / cfg["libraries"][0]).resolve()
-            self.alias[corner] = cfg["aliases"][-1]
             with gzip.open(release / "reports" / corner / "model.json.gz", "rt") as fp:
                 self.model[corner] = json.load(fp)
 
@@ -295,11 +296,12 @@ class Readback:
 def main() -> None:
     """Run all release checks and save one combined comparison CSV."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--release", type=Path, default=OwasPaths.output / "revision3")
+    parser.add_argument("--release", type=Path, default=OwasPaths.output / "owas")
     parser.add_argument("--work", type=Path, default=OwasPaths.output / "readback")
+    parser.add_argument("--sta", help="OpenSTA executable (default: STA, then sta on PATH)")
     args = parser.parse_args()
     print("Case 1 deliberately tests interpolation above the 0.8 ns UserCLK limit at 0.886 ns.")
-    check = Readback(args.release.resolve(), args.work.resolve())
+    check = Readback(args.release.resolve(), args.work.resolve(), args.sta)
     with (check.work / "comparison.csv").open("w", newline="") as fp:
         writer = csv.writer(fp)
         writer.writerow(["case", "pin", "edge", "metric", "expected_ns", "observed_ns", "error_ns"])

@@ -7,6 +7,7 @@ the parent. Logical aliasing is independent of resistive contact stitching.
 from __future__ import annotations
 
 import re
+from collections import defaultdict
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeAlias
 
@@ -82,6 +83,7 @@ class TileConnectivity:
         self.parent_ids = {
             bit: self._root(("", bit))[1] for n in self.top.widths for bit in self.top.bits(n)
         }
+        self.local_ids = {self.top.name: self.parent_ids}
         self.extern_ids = {self.parent_ids[n] for n in self.external}
         self._bind_tiles(src)
         self.nets: dict[BitKey, str] = {}
@@ -117,6 +119,7 @@ class TileConnectivity:
                 if kind == src.top or any(i.kind in src.tiles for i in module.instances.values()):
                     raise ValueError(f"{kind}: nested tiles require flattened tile views")
                 modules[kind] = module
+                self.local_ids[kind] = self._local_ids(module)
                 self.fragments[kind] = read_spef(tile.spef, kind)
                 self.pin_directions[kind] = module.port_bits()
             module = self.modules[owner] = modules[kind]
@@ -137,6 +140,42 @@ class TileConnectivity:
             if owner:
                 for a, b in module.aliases:
                     self._join((owner, a), (owner, b))
+
+    @staticmethod
+    def _local_ids(module: Module) -> dict[str, str]:
+        """Group wire aliases before tile ports merge into parent nets.
+
+        Parameters
+        ----------
+        module : Module
+            One tile type shared by all its instances.
+
+        Returns
+        -------
+        dict
+            Local wire bit to local representative. This mapping determines
+            if a tile supplied a distributed net, independently of any
+            extraction on a neighboring instance sharing the flat net.
+        """
+        aliases: defaultdict[str, list[str]] = defaultdict(list)
+        for left, right in module.aliases:
+            aliases[left].append(right)
+            aliases[right].append(left)
+        names = {bit: bit for name in module.widths for bit in module.bits(name)}
+        seen: set[str] = set()
+        for start in aliases:
+            if start in seen:
+                continue
+            pending = [start]
+            while pending:
+                bit = pending.pop()
+                if bit in seen:
+                    continue
+                seen.add(bit)
+                if bit in names:
+                    names[bit] = start
+                pending.extend(aliases[bit])
+        return names
 
     def _reserve_names(self) -> None:
         """Preserve external pin names and keep leaf labels distinct from wires.
@@ -273,6 +312,37 @@ class TileConnectivity:
                         pins.append(f".{escaped(pin)}({expr})")
                 print(f"  {escaped(cell.kind)} {label} (" + ", ".join(pins) + ");", file=stream)
             print("endmodule", file=stream)
+
+    def ideal_terminals(self) -> frozenset[str]:
+        """Identify flattened pins on wires wholly inside omitted RC views.
+
+        Returns
+        -------
+        frozenset of str
+            OpenSTA names eligible for intentional ideal-wire treatment.
+            A wire touching any supplied view still needs clock annotation,
+            even when the file accidentally omits its entire net record.
+        """
+        if all(self.fragments.values()) or not any(self.fragments.values()):
+            return frozenset()
+        # Check all connected hierarchy levels before accepting ideal wires.
+        # Flattening can rename instances or join passive port aliases.
+        extracted = {
+            self.net(owner, bit)
+            for owner, module in self.modules.items()
+            if self.fragments[module.name]
+            for base in module.widths
+            for bit in module.bits(base)
+        }
+        terminals = set(self.external) - extracted
+        for (owner, inst), label in self.cells.items():
+            module = self.modules[owner]
+            if self.fragments[module.name]:
+                continue
+            for pin, bits in module.instances[inst].connections.items():
+                if bits and all(self.net(owner, b) not in extracted for b in bits):
+                    terminals.add(f"{label}/{pin}")
+        return frozenset(terminals)
 
     def write_spef(self, path: Path) -> None:
         """Stitch the component parasitics using the allocated leaf labels.

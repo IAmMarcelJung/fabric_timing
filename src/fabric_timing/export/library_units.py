@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from fabric_timing.domain.interface import Polarity
+from fabric_timing.tiles.view_io import load
 
 
 @dataclass(frozen=True)
@@ -60,7 +61,7 @@ def library_metadata(path: Path) -> dict[str, float]:
     ValueError
         If units differ from ns and pF or voltage or temperature is missing.
     """
-    text = re.sub(r"/\*.*?\*/", "", path.read_text(), flags=re.S)
+    text = re.sub(r"/\*.*?\*/", "", load(path), flags=re.S)
     if not re.search(r'\btime_unit\s*:\s*"?1ns"?\s*;', text) or not re.search(
         r"capacitive_load_unit\s*\(\s*1\s*,\s*pf\s*\)", text, re.I
     ):

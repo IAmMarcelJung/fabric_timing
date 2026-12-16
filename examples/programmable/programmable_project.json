@@ -1,0 +1,22 @@
+{
+  "fabric": {
+    "top": "sampled",
+    "netlist": "sampled.v",
+    "clocks": ["north", "south"],
+    "static": ["select_row", "bypass"]
+  },
+  "sampling": {
+    "register": {"name": "sg13cmos5l_dfrbpq_1"},
+    "ties": {"RESET_B": 1},
+    "paths_per_pin": 2
+  },
+  "clock_tree": true,
+  "grid": {
+    "clock": [0.0, 0.25, 0.8],
+    "data": [0.0, 0.25],
+    "loads": [0.0, 0.02]
+  },
+  "corners": {
+    "typ": {"libraries": ["../libraries/sg13cmos5l_stdcell_typ_1p20V_25C.lib"]}
+  }
+}

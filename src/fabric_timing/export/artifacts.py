@@ -7,12 +7,35 @@ all published files, including the readback report, after validation.
 import csv
 import gzip
 import hashlib
+import io
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 
 from fabric_timing.configuration.settings import Project
 from fabric_timing.domain.interface import Model
+
+
+@contextmanager
+def compressed_report(path: Path) -> Iterator[io.TextIOWrapper]:
+    """Write compressed evidence without a build timestamp or staging path.
+
+    Parameters
+    ----------
+    path : Path
+        Destination inside the corner report directory.
+
+    Yields
+    ------
+    io.TextIOWrapper
+        UTF-8 stream suitable for JSON or CSV output.
+    """
+    with path.open("wb") as target:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=target, mtime=0) as archive:
+            with io.TextIOWrapper(archive, encoding="utf-8", newline="") as stream:
+                yield stream
 
 
 def digest(path: Path) -> str:
@@ -44,7 +67,7 @@ def save_measurement(model: Model, reports: Path, limit_ns: float) -> None:
     limit_ns : float
         Transition threshold in ns used to derive the load limits.
     """
-    with gzip.open(reports / "model.json.gz", "wt") as stream:
+    with compressed_report(reports / "model.json.gz") as stream:
         json.dump(asdict(model), stream, allow_nan=False)
     with (reports / "limits.csv").open("w", newline="") as output:
         writer = csv.writer(output)

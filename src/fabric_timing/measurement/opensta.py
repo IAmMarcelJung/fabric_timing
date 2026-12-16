@@ -56,8 +56,10 @@ class Sta:
         ) as tcl:
             tcl.write(commands + '\nputs "__FABRIC_TIMING_DONE__"\nexit\n')
         script = Path(tcl.name)
+        # OpenSTA interpolates the startup script into a Tcl command. Use only
+        # its basename so a space in the working directory cannot split it.
         result = subprocess.run(
-            [self.executable, "-no_init", "-no_splash", "-exit", script],
+            [self.executable, "-no_init", "-no_splash", "-exit", script.name],
             cwd=self.work,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,

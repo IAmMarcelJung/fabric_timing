@@ -7,18 +7,17 @@ before tying a register index or capacitance to a physical net.
 
 import hashlib
 import json
-import math
 import re
-from collections.abc import Iterator
 from pathlib import Path
 from typing import TypeAlias, TypedDict
 
 from examples.owas.b907341 import B907341
+from examples.owas.source.physical_data import payload
+from fabric_timing.programmable.liberty_tables import CellPins, read_pins
 
 Connections: TypeAlias = dict[str, str]
 Instances: TypeAlias = dict[str, tuple[str, Connections]]
 Ports: TypeAlias = dict[str, tuple[str, int]]
-CellPins: TypeAlias = dict[str, dict[str, tuple[str, float]]]
 
 
 class Tile(TypedDict):
@@ -135,7 +134,7 @@ def layout(netlist: Path, lef: Path) -> tuple[Ports, Instances, float]:
     area : float
         Rectangular macro area in square microns.
     """
-    text = netlist.read_text()
+    text = payload(netlist).decode().replace("\r\n", "\n")
     require(re.search(r"\bmodule\s+eFPGA\s*\(", text), f"{netlist}: expected module eFPGA")
     require(not re.search(r"^\s*assign\b", text, re.MULTILINE), "Unexpected top-level assign")
     ports: Ports = {
@@ -160,7 +159,7 @@ def layout(netlist: Path, lef: Path) -> tuple[Ports, Instances, float]:
         len(top) == B907341.tiles and len(ports) == B907341.port_groups,
         "Expected 166 tiles and 978 port groups",
     )
-    abstract = lef.read_text()
+    abstract = payload(lef).decode().replace("\r\n", "\n")
     pins = {
         p: d.lower()
         for p, d in re.findall(r"\bPIN\s+(\S+)\s+DIRECTION\s+(\w+)", abstract)
@@ -175,27 +174,6 @@ def layout(netlist: Path, lef: Path) -> tuple[Ports, Instances, float]:
     if size is None or not re.search(r"\bMACRO\s+eFPGA\b", abstract):
         raise ValueError(f"{lef}: missing eFPGA or SIZE")
     return ports, top, float(size[1]) * float(size[2])
-
-
-def _sections(text: str, name: str) -> Iterator[tuple[str, str]]:
-    """Split the PDK Liberty files at successive declarations of the same kind.
-
-    Parameters
-    ----------
-    text : str
-        Whole library or a single cell section.
-    name : str
-        Either "cell" or "pin". Both start a separate line in these files.
-
-    Yields
-    ------
-    tuple[str, str]
-        Declared name and section text up to the next peer declaration.
-    """
-    starts = list(re.finditer(rf'^\s*{name}\s*\(\s*"?(\w+)"?\s*\)\s*\{{', text, re.MULTILINE))
-    for i, match in enumerate(starts):
-        end = starts[i + 1].start() if i + 1 < len(starts) else len(text)
-        yield match[1], text[match.end() : end]
 
 
 def cell_pins(libraries: tuple[Path, ...], used: set[str]) -> CellPins:
@@ -218,42 +196,4 @@ def cell_pins(libraries: tuple[Path, ...], used: set[str]) -> CellPins:
     ValueError
         For inconsistent units, voltages, temperatures or cell definitions.
     """
-    result: CellPins = {}
-    corner: tuple[float, float] | None = None
-    for path in libraries:
-        text = path.read_text()
-        if not any(cell in used for cell, _ in _sections(text, "cell")):
-            continue
-        require(
-            re.search(
-                r'\bcapacitive_load_unit\s*\(\s*1(?:\.0+)?\s*,\s*"?pf"?\s*\)', text, re.IGNORECASE
-            ),
-            f"{path}: expected pF Liberty loads",
-        )
-        require(re.search(r'\btime_unit\s*:\s*"1ns"', text), f"{path}: expected ns Liberty time")
-        # Catch a common ambiguous glob: the slow standard-cell library also
-        # exists for a different supply than the routed tile's latch library.
-        voltage = re.search(r"\bnom_voltage\s*:\s*([0-9.eE+-]+)", text)
-        temp = re.search(r"\bnom_temperature\s*:\s*([0-9.eE+-]+)", text)
-        if voltage is None or temp is None:
-            raise ValueError(f"{path}: expected nominal voltage and temperature")
-        current = float(voltage[1]), float(temp[1])
-        require(corner is None or corner == current, f"{path}: inconsistent voltage or temperature")
-        corner = current
-        for cell, body in _sections(text, "cell"):
-            if cell not in used:
-                continue
-            require(cell not in result, f"Multiple libraries define {cell} for this corner")
-            pins = {}
-            for pin, block in _sections(body, "pin"):
-                direction = re.search(r'\bdirection\s*:\s*"?(\w+)', block)
-                cap = re.search(r"\bcapacitance\s*:\s*([0-9.eE+-]+)", block)
-                if direction is None or direction[1] not in ("input", "output"):
-                    raise ValueError(f"{cell}.{pin}: direction")
-                require(cap or direction[1] == "output", f"{cell}.{pin}: no input capacitance")
-                value = float(cap[1]) if cap else 0.0
-                require(math.isfinite(value) and value >= 0, f"{cell}.{pin}: bad capacitance")
-                pins[pin] = direction[1], value
-            result[cell] = pins
-    require(used <= result.keys(), f"Missing Liberty cells {sorted(used - result.keys())}")
-    return result
+    return read_pins(libraries, used, upper=False)

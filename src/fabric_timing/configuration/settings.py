@@ -9,13 +9,14 @@ from __future__ import annotations
 import json
 import math
 import os
-import shutil
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from fabric_timing.configuration.case_analysis import CaseAnalysis
-from fabric_timing.configuration.inputs import file, identifier, optional_path
+from fabric_timing.configuration.fabric_spec import Fabric as Fabric
+from fabric_timing.configuration.inputs import file, identifier, optional_path, resolve_sta
+from fabric_timing.configuration.route_settings import Sampling
 
 
 @dataclass(frozen=True)
@@ -114,96 +115,6 @@ class Corner:
 
 
 @dataclass(frozen=True)
-class Fabric:
-    """Describe macro pins and the source of the timing measurements.
-
-    Parameters
-    ----------
-    top : str
-        Macro name in the generated Liberty.
-    clocks : tuple of str
-        Distinct input clock pins.
-    netlist : Path or None, optional
-        Structural Verilog for the built-in provider.
-    spef : Path or None, optional
-        Default top-level parasitics.
-    tiles : dict, optional
-        Tile types mapped to netlist and optional SPEF pairs.
-    static : tuple of str, optional
-        Pins excluded from synchronous timing.
-    forwarded : dict of str to str, optional
-        Output clocks mapped to their input clocks.
-    area : float or None, optional
-        Positive macro area for Liberty.
-    power : tuple of str or None, optional
-        Supply and ground pin names, in that order.
-    source : dict of str to str or None, optional
-        Named input paths for an external provider.
-    case_analysis : dict of str to int, optional
-        Static pins held at logic zero or one during measurement.
-    """
-
-    top: str
-    clocks: tuple[str, ...]
-    netlist: Path | None = None
-    spef: Path | None = None
-    tiles: dict[str, tuple[Path, Path | None]] = field(default_factory=dict)
-    static: tuple[str, ...] = ()
-    forwarded: dict[str, str] = field(default_factory=dict)
-    area: float | None = None
-    power: tuple[str, str] | None = None
-    source: dict[str, str] | None = None
-    case_analysis: dict[str, int] = field(default_factory=dict)
-
-    def __post_init__(self) -> None:
-        """Normalize pin lists and enforce mutually exclusive source modes."""
-        identifier(self.top)
-        for key in ("clocks", "static", "power"):
-            names = getattr(self, key)
-            if isinstance(names, str):
-                raise ValueError(f"{key} must be a sequence of pin names")
-            if names is not None:
-                object.__setattr__(self, key, tuple(names))
-        self._validate_pins()
-        self._resolve_inputs()
-
-    def _validate_pins(self) -> None:
-        """Check pin roles, clock references and physical attributes."""
-        CaseAnalysis.validate(self.case_analysis, self.static)
-        if not self.clocks or len(set(self.clocks)) != len(self.clocks):
-            raise ValueError("Supply distinct clock pin names")
-        if self.area is not None and (not math.isfinite(self.area) or self.area <= 0):
-            raise ValueError("Area must be positive")
-        if self.power is not None and (len(self.power) != 2 or len(set(self.power)) != 2):
-            raise ValueError("Provide two distinct supply pin names")
-        for name in (*self.clocks, *self.forwarded, *self.static, *(self.power or ())):
-            identifier(name, bus=True)
-        if not set(self.forwarded.values()) <= set(self.clocks):
-            raise ValueError("Unknown source of a forwarded clock")
-        if len(set(self.clocks) | set(self.static) | set(self.forwarded)) != (
-            len(self.clocks) + len(self.static) + len(self.forwarded)
-        ):
-            raise ValueError("Overlapping clock, forwarded or static roles")
-
-    def _resolve_inputs(self) -> None:
-        """Resolve structural file paths or leave external inputs to the provider."""
-        if self.source is not None:
-            if self.netlist or self.spef or self.tiles:
-                raise ValueError("Provide either an external source or a structural netlist")
-            return
-        if not self.netlist:
-            raise ValueError("Missing structural netlist")
-        object.__setattr__(self, "netlist", file(self.netlist))
-        if self.spef:
-            object.__setattr__(self, "spef", file(self.spef))
-        object.__setattr__(
-            self,
-            "tiles",
-            {identifier(t): (file(p), file(s) if s else None) for t, (p, s) in self.tiles.items()},
-        )
-
-
-@dataclass(frozen=True)
 class Project:
     """Collect all inputs needed to generate a consistent set of corner views.
 
@@ -231,6 +142,12 @@ class Project:
         Tcl variable mapping analysis corners to generated views.
     mode : str or None, optional
         Selected configuration label for the release manifest.
+    use_spef : bool, optional
+        Set false to request ideal wires for all views. The JSON loader then
+        disregards SPEF paths before checking for files.
+    sampling : Sampling or None, optional
+        Explicitly request a sampled, registered-only model. Defaults to
+        structural timing with active bypass rejection.
     """
 
     fabric: Fabric
@@ -244,6 +161,8 @@ class Project:
     instance_variable: str = "FABRIC_INSTANCE"
     mapping_variable: str = "FABRIC_CORNER_MAP"
     mode: str | None = None
+    use_spef: bool = True
+    sampling: Sampling | None = None
 
     def __post_init__(self) -> None:
         """Validate runtime settings and require unambiguous corner names."""
@@ -256,8 +175,22 @@ class Project:
                 raise ValueError("A named mode requires static assignments")
         if not os.access(self.sta, os.X_OK):
             raise ValueError("OpenSTA is not executable")
-        if any(type(x) is not bool for x in (self.pulse, self.clock_tree)):
-            raise ValueError("pulse and clock_tree must be boolean")
+        if any(type(x) is not bool for x in (self.pulse, self.clock_tree, self.use_spef)):
+            raise ValueError("pulse, clock_tree and use_spef must be boolean")
+        if not self.use_spef:
+            fabric = replace(
+                self.fabric,
+                spef=None,
+                tiles={name: (netlist, None) for name, (netlist, _) in self.fabric.tiles.items()},
+            )
+            corners = tuple(replace(view, spef=None, tile_spefs={}) for view in self.corners)
+            object.__setattr__(self, "fabric", fabric)
+            object.__setattr__(self, "corners", corners)
+        if self.sampling is not None:
+            if self.fabric.source is not None or not isinstance(self.sampling, Sampling):
+                raise ValueError("Sampling requires a mapped structural fabric")
+            if self.fabric.case_analysis:
+                raise ValueError("Use structural timing for case analysis or a configured netlist")
         if not self.corners:
             raise ValueError("No corners")
         if not all(math.isfinite(x) and x > 0 for x in (self.max_transition_ns, self.period_ns)):
@@ -271,8 +204,6 @@ class Project:
             if self.fabric.source is None:
                 if set(corner.tile_spefs) - self.fabric.tiles.keys():
                     raise ValueError("Corner overrides unknown tile SPEFs")
-            elif corner.tile_spefs:
-                raise ValueError("Set tile_spefs in the external source definition")
 
     @classmethod
     def load(
@@ -282,6 +213,7 @@ class Project:
         sta: Path | None = None,
         mode: str | None = None,
         cases: Mapping[str, int] | None = None,
+        use_spef: bool | None = None,
     ) -> Project:
         """Load a JSON project with file-relative input paths.
 
@@ -296,6 +228,9 @@ class Project:
             Select one named entry from the project's modes.
         cases : mapping of str to int or None, optional
             Additional static input levels for this run.
+        use_spef : bool or None, optional
+            Override the project setting. False skips top and tile RC inputs
+            including all corner overrides, even when the files are absent.
 
         Returns
         -------
@@ -306,7 +241,21 @@ class Project:
         root = cfg.parent
         obj = json.loads(cfg.read_text())
 
+        configured_rc = obj.pop("use_spef", True)
+        if use_spef is None:
+            use_spef = configured_rc
+        if type(use_spef) is not bool:
+            raise ValueError("use_spef must be boolean")
         data = obj.pop("fabric")
+        if not use_spef:
+            data.pop("spef", None)
+            data["tile_rc"] = None
+            data["require_tile_spef"] = False
+            for tile in data.get("tiles", {}).values():
+                tile.pop("spef", None)
+            for view in obj["corners"].values():
+                view.pop("spef", None)
+                view.pop("tile_spefs", None)
         selection = CaseAnalysis.select(
             data.get("static", ()),
             data.pop("case_analysis", {}),
@@ -315,10 +264,13 @@ class Project:
             cases,
         )
         if "source" in data:
-            data["source"] = {k: str((root / v).resolve()) for k, v in data["source"].items()}
+            data["source"] = {
+                k: str((root / v).resolve()) for k, v in data["source"].items() if v is not None
+            }
         fabric = Fabric(
             case_analysis=selection.levels,
             netlist=optional_path(root, data.pop("netlist", None)),
+            tile_dir=optional_path(root, data.pop("tile_dir", None)),
             spef=optional_path(root, data.pop("spef", None)),
             tiles={
                 t: (root / x["netlist"], optional_path(root, x.get("spef")))
@@ -337,13 +289,13 @@ class Project:
             for name, view in obj.pop("corners").items()
         )
         configured = optional_path(root, obj.pop("sta", None))
-        executable = sta or os.environ.get("STA") or configured or shutil.which("sta")
-        if not executable:
-            raise ValueError("Set sta in the project or supply --sta /path/to/sta")
+        sampling = obj.pop("sampling", None)
         return cls(
             fabric,
             corners,
-            Path(executable),
+            resolve_sta(sta, configured),
+            use_spef=use_spef,
+            sampling=Sampling.from_dict(**sampling) if sampling is not None else None,
             grid=Grid(**obj.pop("grid", {})),
             mode=selection.name,
             **obj,

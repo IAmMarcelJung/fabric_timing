@@ -1,5 +1,5 @@
 # Called by check_parent.py from an isolated work directory for each release/PVT.
-set archive $::env(P16_ARCHIVE)
+set archive $::env(OWAS_ARCHIVE)
 set view $::env(VIEW)
 set corner nom_$view
 set pair $::env(PAIR)

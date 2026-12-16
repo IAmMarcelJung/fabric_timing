@@ -7,6 +7,7 @@ late data for both polarities at every measured grid point.
 import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from typing import ClassVar
 
 from fabric_timing.configuration.inputs import identifier
 from fabric_timing.configuration.settings import Fabric, Grid
@@ -14,7 +15,7 @@ from fabric_timing.domain.interface import Matrix, Model, Pin, Polarity
 from fabric_timing.measurement.boundary_probe import BoundaryProbe, Sample
 from fabric_timing.measurement.context import Context
 from fabric_timing.measurement.opensta import unannotated
-from fabric_timing.tiles import Assembly, Tile
+from fabric_timing.measurement.physical_inputs import PhysicalInputs
 
 
 @dataclass(frozen=True)
@@ -78,6 +79,8 @@ class Structural:
     virtual reference supplies the launch and capture times for external data.
     """
 
+    supports_tile_spefs: ClassVar[bool] = True
+
     def measure(self, context: Context) -> Model:
         """Measure the complete boundary of a structural design for one PVT.
 
@@ -100,15 +103,15 @@ class Structural:
         """
         project, corner = context.project, context.corner
         fabric = project.fabric
-        netlist, spef = fabric.netlist, corner.spef or fabric.spef
-        if netlist is None:
-            raise ValueError("The structural provider requires a netlist")
-        if fabric.tiles:
-            tiles = {
-                name: Tile(verilog, corner.tile_spefs.get(name, default_rc))
-                for name, (verilog, default_rc) in fabric.tiles.items()
-            }
-            netlist, spef = Assembly(fabric.top, netlist, spef, tiles).build(context.work)
+        physical = PhysicalInputs.resolve(fabric, corner)
+        coverage = physical.coverage()
+        if coverage["coverage"] != "all_supplied":
+            print(
+                f"{corner.name}  {coverage['coverage']} interconnect coverage. "
+                "Missing SPEFs use ideal wires. See manifest.json for each level.",
+                flush=True,
+            )
+        netlist, spef, ideal = physical.prepare(context.work)
         sta = context.sta
         link = sta.link(corner.libraries, netlist, fabric.top, spef)
         link += "set_cmd_units -time ns -capacitance pF\n"
@@ -118,13 +121,20 @@ class Structural:
         link += sta.cases(fabric.case_analysis.items())
         model = Model(fabric.top, pins, project.grid, fabric.area)
         skipped = unannotated(raw) if spef else set()
+        if skipped:
+            print(
+                f"{corner.name}  {len(skipped)} unannotated drivers. See manifest.json.", flush=True
+            )
         model.details.update(
             mode="structural" if spef is None else "physical",
             unannotated_drivers=sorted(skipped),
+            intentional_ideal_drivers=sorted(skipped & ideal),
+            parasitics=coverage,
+            inputs_sha256=physical.hashes(),
             tile_types=len(fabric.tiles),
             case_analysis=fabric.case_analysis,
         )
-        context.pulses(model, netlist, spef, fabric.top)
+        context.pulses(model, netlist, spef, fabric.top, ideal_drivers=ideal)
         commands = link + f"set period {project.period_ns}\n"
         port_sets = {
             "inputs": [n for n, p in pins.items() if p.direction == "input" and p.role == "data"],

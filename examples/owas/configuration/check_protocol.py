@@ -12,14 +12,40 @@ import subprocess
 import tempfile
 from pathlib import Path
 from typing import ClassVar
+from zipfile import ZipFile
 
 
 class _Bench:
     """Locate the pinned subsystem inputs and local configuration harness."""
 
     folder: ClassVar[Path] = Path(__file__).resolve().parent
-    subsystem: ClassVar[Path] = folder.parents[4] / "project16/work/subsystem"
+    archive: ClassVar[Path] = folder / "protocol_rtl.zip"
     top: ClassVar[str] = "config_protocol_tb"
+
+
+def unpack(work: Path) -> Path:
+    """Stage only the RTL files listed in the pinned input manifest.
+
+    Parameters
+    ----------
+    work : Path
+        Fresh temporary build directory.
+
+    Returns
+    -------
+    Path
+        Root of the staged subsystem and fabric RTL.
+    """
+    folder = work / "rtl"
+    with ZipFile(_Bench.archive) as source:
+        for line in (_Bench.folder / "rtl.sha256").read_text().splitlines():
+            _, member = line.split()
+            path = folder / member
+            if not path.resolve().is_relative_to(folder.resolve()):
+                raise ValueError(f"Unexpected RTL path {member}")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(source.read(member))
+    return folder
 
 
 def inputs(subsystem: Path) -> list[Path]:
@@ -84,13 +110,13 @@ def run(cmd: list[str], work: Path) -> str:
     return result.stdout
 
 
-def check(subsystem: Path = _Bench.subsystem, *, temp: Path | None = None) -> str:
+def check(subsystem: Path | None = None, *, temp: Path | None = None) -> str:
     """Compile and run the configuration bench in an isolated directory.
 
     Parameters
     ----------
-    subsystem : Path, optional
-        Root of the pinned subsystem checkout.
+    subsystem : Path or None, optional
+        Use this matching subsystem checkout instead of the bundled RTL.
     temp : Path or None, optional
         Parent directory for temporary simulation files.
 
@@ -106,12 +132,12 @@ def check(subsystem: Path = _Bench.subsystem, *, temp: Path | None = None) -> st
     RuntimeError
         If the build, simulation or observation count check fails.
     """
-    sources = inputs(subsystem)
     for tool in ("verilator", "make", "g++"):
         if not shutil.which(tool):
             raise FileNotFoundError(f"Missing tool {tool}")
     with tempfile.TemporaryDirectory(prefix="owas-config-", dir=temp) as directory:
         work = Path(directory)
+        sources = inputs(subsystem if subsystem is not None else unpack(work))
         version = run(["verilator", "--version"], work).strip()
         match = re.match(r"Verilator (\d+)\.", version)
         if not match or int(match[1]) < 5:
@@ -168,7 +194,11 @@ def check(subsystem: Path = _Bench.subsystem, *, temp: Path | None = None) -> st
 def main() -> None:
     """Run the pinned simulation and print the observation table."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--subsystem", type=Path, default=_Bench.subsystem)
+    parser.add_argument(
+        "--subsystem",
+        type=Path,
+        help="Override the bundled RTL with a matching subsystem checkout.",
+    )
     args = parser.parse_args()
     print(check(args.subsystem), end="")
 

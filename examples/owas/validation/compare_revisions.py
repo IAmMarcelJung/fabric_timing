@@ -129,11 +129,14 @@ def compare(r2: Path, new: Path, corner: str) -> dict[str, str | int | float]:
 def main() -> None:
     """Write and print the comparison CSV for all three cell corners."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--r2", type=Path, default=OwasPaths.previous)
-    parser.add_argument("--release", type=Path, default=OwasPaths.output / "revision3")
+    parser.add_argument(
+        "--r2", type=Path, required=True, help="Extracted revision 2 model directory"
+    )
+    parser.add_argument("--release", type=Path, default=OwasPaths.output / "owas")
     parser.add_argument("--csv", type=Path, default=OwasPaths.output / "comparison.csv")
     args = parser.parse_args()
     rows = [compare(args.r2, args.release, c) for c in ("slow", "typ", "fast")]
+    args.csv.parent.mkdir(parents=True, exist_ok=True)
     with args.csv.open("w", newline="") as fp:
         writer = csv.DictWriter(fp, fieldnames=rows[0])
         writer.writeheader()

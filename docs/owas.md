@@ -4,7 +4,7 @@ The [OWAS provider](../examples/owas/) is a separate application of the
 characterization API. The installed package has no dependency on this
 fabric or its files. The example uses the nine-column eFPGA from b907341
 and its recovered tile connectivity. For other fabrics with routed tile
-netlists, see [tile assembly](tiles.md).
+netlists, use [tile assembly](tiles.md) and [registered route sampling](programmable.md).
 
 ## Running the example
 
@@ -12,10 +12,14 @@ From the timing project directory, select the example provider explicitly.
 The output directory must be new or empty. The direct CLI invocation is
 
 ~~~bash
-uv run fabric-timing examples/owas/owas_project.json --adapter examples/owas -j 6 -o ../output/owas-rebuilt
+uv run fabric-timing examples/owas/owas_project.json --adapter examples/owas -j 6 -o out/owas
+(cd out/owas && sha256sum -c ../../examples/owas/expected_timing.sha256)
+uv run python examples/owas/validation/verify_release.py
 ~~~
 
-For embedding in Python, pass the example provider explicitly.
+The checksums cover all six timing files and the common loader from R3, generated with OpenSTA 3.1.0. The independent [readback](readback.md) compares measured timing against the linked views. To generate only the typical view, add `-c typ` and skip the full-release checks.
+
+As an alternative, embed the example provider in Python.
 
 ```bash
 uv run python - <<'PY'
@@ -27,25 +31,28 @@ Characterizer(project, Provider(), jobs=4).generate("out/owas")
 PY
 ```
 
-For a smaller check, run `uv run pytest -q tests/integration/test_owas_provider.py`. The last
-test builds the physical fixtures at the slow corner and links both in
-OpenSTA when available. It skips if the layout or library inputs are absent.
+For a smaller check, run `uv run pytest -q tests/integration/test_owas_provider.py`. The tests cover the physical fixtures, omitted parasitics and per-corner overrides.
 
 ## Physical inputs
 
 Paths in [owas_project.json](../examples/owas/owas_project.json) are relative to that
-file. The following `fabric.source` fields point to data in the workspace.
-The example neither runs the older project nor imports its Python modules.
+file. All the inputs ship in this checkout. See [sources and checksums](../examples/input_sources.md). There are no manual SPEF edits or intermediate files to prepare.
 
 | Field | Role |
 |---|---|
-| `top_netlist` | Routed `eFPGA.nl.v` with 166 tile instances and their actual bus connections. |
+| `top_netlist` | Routed `eFPGA.nl.v.gz` with 166 tile instances and their actual bus connections. |
 | `top_lef` | Macro area and independent check of 1,772 signal pin names and directions. |
-| `top_spef` | Top-level `eFPGA.spef` with the geometry-based UserCLK strap and all 18 taps. Use the corrected file described in [the extraction notes](../../../project16/top_rc.md). |
-| `tile_spefs` | Original 13 `<type>.nom.spef` files. The importer checks `SHA256SUMS` when present. |
-| `tiles` | GDS-recovered `<type>.json` files containing cell connections, ports and passive clock aliases. |
-| `selection` | `selection.json` giving clock nets, direct nets and candidate register indices. These indices refer to sorted register instance names. |
+| `top_spef` | Top-level `eFPGA.spef.gz` with the geometry-based UserCLK strap and all 18 taps. Use the corrected file described in [the extraction notes](../examples/owas/inputs/top_rc.md). |
+| `tile_spefs` | Original 13 nominal extracts, stored as `<type>.nom.spef.gz`. The importer checks `SHA256SUMS` when present. |
+| `tiles` | GDS-recovered `<type>.json.gz` files containing cell connections, ports and passive clock aliases. |
+| `selection` | Optional saved reachability, omitted by default. The provider discovers clock nets, direct nets and candidate registers from the recovered wiring. |
 | `routes` | `route_paths.json.gz` or its uncompressed JSON. The example reuses route identities and ordered cell arcs. It recomputes each output wire capacitance from the extraction. |
+
+The adapter reads plain or gzipped Verilog, LEF, JSON and SPEF files.
+For an explicit path include the file's actual suffix. In the two tile
+directories it looks for the original name first and then appends `.gz`
+if no plain file exists. [Input verification](../examples/input_sources.md)
+covers the stored files and preserves the original extraction hashes.
 
 Each corner supplies the CMOS5L standard-cell library first and the matching
 custom latch library second. Voltage and temperature must agree. The example
@@ -58,6 +65,34 @@ top-level wiring, recovered tile graphs and endpoint selection. The data
 files are tied to this layout. A change to the tile wiring or numbering
 requires a new recovery and route selection. Changing only a library
 corner does not require either step.
+
+## Change the interconnect assumptions
+
+For a quick ideal-wire comparison, add `--no-spef` to the generation command, use a fresh destination and skip the R3 checksum comparison. To study a single level, omit only `fabric.source.top_spef` or `fabric.source.tile_spefs`. The example preserves receiver capacitance and represents omitted conductors with zero wire resistance and capacitance.
+
+Set `corners.<name>.spef` for the top override and `corners.<name>.tile_spefs` for a map from tile type to replacement file. The adapter checks names against the layout. With nominal defaults present, unlisted types retain their nominal extraction. Without the default directory supply all 13 types or leave tile RC entirely ideal. A named file that is missing or fails a check aborts the build. Inspect `views.<name>.details.parasitics` in the manifest for actual filenames, hashes and coverage. The generic structural provider also supports partial extraction by tile type.
+
+The provider discovers the first reachable registers on the recovered
+gate graph and checks the result against the b907341 fingerprint. An
+optional `selection` file must match this fingerprint and use indices
+into sorted register instance names. Generating R3 requires neither
+this cache nor a new synthesis run.
+
+### Why the example keeps a route file
+
+R3 remeasures a specific set of 895 chains from R2. The original search
+selected two nearby FLUT registers per programmable pin by gate count,
+preferring another tile on a tie and avoiding enable and synchronous reset
+shortcuts on capture paths. The second set came from limiting hold and
+early output paths over three cell corners and six clock slews. A local
+two-pattern check held side inputs stable. The 648 nearby chains and
+354 limiting chains shared 107 identical pin, register and gate sequences.
+
+The example retains those exact identities to reproduce R3. It recomputes
+loads, clock arrivals and timing. The [generic sampler](programmable.md)
+selects chains from the supplied netlist and requires no saved route file.
+It cannot reconstruct the historical R2 timing witnesses or prove that
+a given chain is sensitizable.
 
 ## Inspecting the extracted designs
 

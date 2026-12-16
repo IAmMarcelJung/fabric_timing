@@ -1,0 +1,27 @@
+{
+  "width_um": 8.2,
+  "length_um": 3729.83,
+  "m4_area_um2": 30584.966,
+  "m3_area_um2": 14.593300000000001,
+  "feed_cuts": 16,
+  "taps": 18,
+  "via_ohm": 20.0,
+  "m4_sheet_ohm": 0.103,
+  "raw_max_segment_ohm": 39.7906,
+  "corrected_max_m4_segment_ohm": 2.9039719512195123,
+  "raw_cap_pf": 0.176394,
+  "magic_ground_pf": 0.479402,
+  "magic_coupling_pf": 0.576403516999999,
+  "pairs": 836,
+  "total_cap_pf": 1.0558055169999996,
+  "feed_ohm": 2.7156715038027315,
+  "verified_net_count": 1772,
+  "sha256": {
+    "eFPGA.odb": "a1d7e7115ba9f9029087ce2a1252e593c7041d159e3dec3f0c981c2a7a0537ce",
+    "eFPGA.def": "058478cadcd3cd8bfeea64fbe329d44b4962e01d5a2df5667f621c4cb26dbd2c",
+    "eFPGA.mag": "04aa41316ae3cb1438232c67590f0c1e0d683637a5429ba3e61d75061cedd154",
+    "sg13cmos5l.TYP.rules": "85e4bd902538642b3978fd68ec410df35056033f2a5b3975ea90dd9f1c56ae53",
+    "ihp-sg13cmos5l-extract.tech": "58e141c6c85e6b92dcfacc1f530e1ffcd06cb749607d07fcfd411931a8f0edb3",
+    "eFPGA.spef": "ed72ae316153abb666844853de999186cec19dacb7421b47882694841484665d"
+  }
+}

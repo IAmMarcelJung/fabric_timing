@@ -3,12 +3,12 @@
 import re
 from typing import ClassVar, TypeAlias
 
-from examples.owas.measurement.fixed_boundary import RegisterClocks
-from examples.owas.source import OwasBuild
-from examples.owas.source.recovered_design import Route
 from fabric_timing.configuration.settings import Corner
 from fabric_timing.domain.interface import Polarity
 from fabric_timing.measurement.opensta import Sta, unannotated
+from fabric_timing.programmable.endpoint_graph import Route
+from fabric_timing.programmable.minimum_search import RegisterClocks
+from fabric_timing.programmable.route_circuit import RouteCircuit
 
 # Indexed by isolated route number, then by external edge. Both numbers are in ns.
 RouteSamples: TypeAlias = list[dict[str, tuple[float, float]]]
@@ -53,28 +53,29 @@ class RouteSweep:
     link: str
     outputs: set[str]
 
-    def __init__(self, build: OwasBuild, sta: Sta, corner: Corner, period: float) -> None:
+    def __init__(self, build: RouteCircuit, sta: Sta, corner: Corner, period: float) -> None:
         """Prepare the chain fixture and record which Q pins must be annotated.
 
         Parameters
         ----------
-        build : OwasBuild
+        build : RouteCircuit
             Design with routes in the order used to emit the isolated fixture.
         sta : Sta
             OpenSTA runner in the fixture directory.
         corner : Corner
             PVT selection with the standard-cell library first.
         period : float
-            UserCLK period in ns.
+            Clock period in ns.
         """
         self.sta = sta
         self.period = period
+        self.reg = build.register
         self.paths = build.routes
         root = sta.work / "isolated"
-        self.link = sta.link(
-            corner.libraries[:1], root / "chains.v", "chains", root / "chains.spef"
-        )
-        self.outputs = {f"ff{k}/Q" for k, r in enumerate(self.paths) if not r["capture"]}
+        self.link = sta.link(corner.libraries, root / "chains.v", "chains", root / "chains.spef")
+        self.outputs = {
+            f"ff{k}/{self.reg.output}" for k, r in enumerate(self.paths) if not r["capture"]
+        }
 
     def commands(self, regs: RegisterClocks, mm: str, slew: float, load: float) -> str:
         """Create a fresh virtual reference and a measured clock per route.
@@ -107,19 +108,30 @@ class RouteSweep:
                     f"set_clock_latency {clock[late]} [get_clocks c{i}]",
                 ]
             )
-        lines.extend(
-            [
-                "set_input_delay 0 -clock ref [get_ports din*]",
-                "set_output_delay 0 -clock ref [get_ports dout*]",
-                f"set_input_transition {slew} [get_ports din*]",
-                f"set_load {load} [get_ports dout*]",
-            ]
-        )
+        capture = any(r["capture"] for r in self.paths)
+        if capture:
+            lines.extend(
+                [
+                    "set_input_delay 0 -clock ref [get_ports din*]",
+                    f"set_input_transition {slew} [get_ports din*]",
+                ]
+            )
+        if self.outputs:
+            lines.extend(
+                [
+                    "set_output_delay 0 -clock ref [get_ports dout*]",
+                    f"set_load {load} [get_ports dout*]",
+                ]
+            )
         for edge in Polarity.names:
-            for query in [
-                f"-{edge}_from [get_ports din*] -to [get_pins ff*/D] -path_delay {mm}",
-                f"-to [get_ports dout*] -path_delay {mm}_{edge}",
-            ]:
+            queries = []
+            if capture:
+                queries.append(
+                    f"-{edge}_from [get_ports din*] -to [get_pins ff*/{self.reg.data}] -path_delay {mm}"
+                )
+            if self.outputs:
+                queries.append(f"-to [get_ports dout*] -path_delay {mm}_{edge}")
+            for query in queries:
                 lines.append(f'puts "EDGE {edge}"')
                 lines.append(
                     f"report_checks {query} -group_path_count {len(self.paths)} -endpoint_path_count 1 -fields {{cap slew}} -digits 9 -no_line_splits"
@@ -146,7 +158,8 @@ class RouteSweep:
         text = self.sta.run(self.commands(regs, mm, slew, load))
         skipped = unannotated(text)
         if skipped & self.outputs or any(
-            not re.fullmatch(r"clk\d+|tap\d+/\w+|ff\d+/Q", driver) for driver in skipped
+            not re.fullmatch(rf"clk\d+|tap\d+/\S+|ff\d+/{re.escape(self.reg.output)}", driver)
+            for driver in skipped
         ):
             raise ValueError("Unannotated route driver")
         results: RouteSamples = [{} for _ in self.paths]
@@ -171,16 +184,21 @@ class RouteSweep:
                 if capture:
                     if abs(transition - slew) > self.time_tolerance_ns:
                         raise ValueError(f"Wrong capture slew {index}")
-                else:
+                elif "out_wire_pf" in route:
                     last_gate = len(route["steps"]) - 1
                     # Check the final gate sees the physical wire plus the external load.
-                    cap = float(_fields(block, f" g{index}_{last_gate}/")[0])
+                    driver = (
+                        f" g{index}_{last_gate}/"
+                        if last_gate >= 0
+                        else f" ff{index}/{self.reg.output} "
+                    )
+                    cap = float(_fields(block, driver)[0])
                     if abs(cap - route["out_wire_pf"] - load) > self.load_tolerance_pf:
                         raise ValueError(f"Incorrect driver load at {index}")
                 clock = regs[route["ff"]]
                 late = (mm == "max") != capture
                 clock_slew = float(_fields(block, f" clock c{index} (rise edge)")[0])
-                arrival = float(_fields(block, f" ff{index}/CLK ")[-2])
+                arrival = float(_fields(block, f" ff{index}/{self.reg.clock} ")[-2])
                 launch = self.period if capture and mm == "max" else 0
                 if (
                     abs(clock_slew - clock[2 + late]) > self.time_tolerance_ns

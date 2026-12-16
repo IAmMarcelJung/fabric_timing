@@ -10,8 +10,10 @@ from functools import partial
 from pathlib import Path
 from typing import TypeAlias
 
-from examples.owas.source.layout_inputs import CellPins, Tile, require
+from examples.owas.source.layout_inputs import Tile, require
+from examples.owas.source.physical_data import payload
 from examples.owas.source.tile_binding import PinGraph
+from fabric_timing.programmable.liberty_tables import CellPins
 
 # Preserve the original decimal resistance text when emitting records.
 Resistor: TypeAlias = tuple[str, str, str]
@@ -158,10 +160,10 @@ class Spef:
         checksum : str, optional
             Expected SHA-256 digest of the original byte stream.
         """
-        payload = path.read_bytes()
+        data = payload(path)
         if checksum:
-            require(hashlib.sha256(payload).hexdigest() == checksum, f"{path}: checksum mismatch")
-        text = payload.decode().replace("\r\n", "\n")
+            require(hashlib.sha256(data).hexdigest() == checksum, f"{path}: checksum mismatch")
+        text = data.decode().replace("\r\n", "\n")
         self.header, contents = text.split("*NAME_MAP", 1)
         for entry in (f'*DESIGN "{name}"', "*C_UNIT 1 PF", "*R_UNIT 1 OHM", "*T_UNIT 1 NS"):
             require(entry in self.header.splitlines(), f"{path}: expected {entry}")

@@ -12,7 +12,10 @@ from pathlib import Path
 
 from fabric_timing.characterizer import Characterizer
 from fabric_timing.configuration.case_analysis import CaseAnalysis
-from fabric_timing.configuration.settings import Project
+from fabric_timing.configuration.inputs import resolve_sta
+from fabric_timing.configuration.register_cell import RegisterCell
+from fabric_timing.configuration.route_settings import Sampling
+from fabric_timing.configuration.settings import Corner, Fabric, Project
 from fabric_timing.measurement.context import Provider
 
 
@@ -58,6 +61,117 @@ def _provider(folder: Path) -> Provider:
         sys.path.remove(str(root))
 
 
+def _direct_project(args: argparse.Namespace) -> Project:
+    """Build a single-corner project directly from structural design files.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Parsed command with a mapped top netlist and technology libraries.
+
+    Returns
+    -------
+    Project
+        Validated settings shared by the structural provider and writers.
+
+    Raises
+    ------
+    ValueError
+        If mandatory inputs are absent or options select conflicting flows.
+    """
+    if not args.top or not args.clock or not args.lib:
+        raise ValueError("--netlist requires --top, at least one --clock and at least one --lib")
+    if args.adapter or args.mode:
+        raise ValueError("--adapter and --mode require a JSON project")
+    if args.corners and len(args.corners) != 1:
+        raise ValueError("Use a JSON project to supply distinct libraries for multiple corners")
+    if args.no_spef and (args.spef or args.require_tile_spef or args.tile_rc):
+        raise ValueError("--no-spef conflicts with explicit extraction options")
+    if args.no_tile_spef and (args.tile_rc or args.require_tile_spef):
+        raise ValueError("--no-tile-spef conflicts with explicit tile extraction options")
+    if (args.tile_rc or args.require_tile_spef or args.no_tile_spef) and not args.tile_dir:
+        raise ValueError("Tile discovery options require --tile-dir")
+    if (args.register_tie or args.paths_per_pin is not None) and not args.sample_register:
+        raise ValueError("Route sampling options require --sample-register")
+    sampling = None
+    if args.sample_register:
+        sampling = Sampling(
+            RegisterCell(args.sample_register),
+            2 if args.paths_per_pin is None else args.paths_per_pin,
+            CaseAnalysis.parse(args.register_tie),
+        )
+    cases = CaseAnalysis.parse(args.case)
+    # The direct form has no static-pin declaration in JSON. Naming a case
+    # explicitly also identifies it as a static input.
+    fabric = Fabric(
+        args.top,
+        tuple(args.clock),
+        netlist=args.netlist,
+        spef=args.spef,
+        tile_dir=args.tile_dir,
+        tile_rc=None if args.no_spef or args.no_tile_spef else (args.tile_rc or "nom"),
+        require_tile_spef=args.require_tile_spef,
+        static=tuple(dict.fromkeys([*(args.static or []), *cases])),
+        case_analysis=cases,
+    )
+    name = args.corners[0] if args.corners else "nominal"
+    corner = Corner(name, tuple(args.lib))
+    return Project(
+        fabric,
+        (corner,),
+        resolve_sta(args.sta),
+        clock_tree=args.clock_tree,
+        pulse=not args.no_pulse,
+        use_spef=not args.no_spef,
+        sampling=sampling,
+    )
+
+
+def _project(args: argparse.Namespace) -> Project:
+    """Select the direct or JSON entry point without silently ignoring options.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Parsed CLI options.
+
+    Returns
+    -------
+    Project
+        Resolved project with the requested static and RC settings.
+    """
+    if args.netlist:
+        return _direct_project(args)
+    if any(
+        (
+            args.top,
+            args.clock,
+            args.lib,
+            args.spef,
+            args.tile_dir,
+            args.tile_rc,
+            args.require_tile_spef,
+            args.no_tile_spef,
+            args.static,
+            args.clock_tree,
+            args.no_pulse,
+            args.sample_register,
+            args.paths_per_pin is not None,
+            args.register_tie,
+        )
+    ):
+        raise ValueError("Direct design options require --netlist. Set them in JSON for a project")
+    if args.mode and len(args.mode) > 1:
+        raise ValueError("Choose one --mode per release")
+    return Project.load(
+        args.project,
+        sta=args.sta,
+        mode=args.mode[0] if args.mode else None,
+        cases=CaseAnalysis.parse(args.case),
+        use_spef=False if args.no_spef else None,
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Generate timing files and print the published release directory.
 
@@ -74,9 +188,45 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Generate measured Liberty and minimum-delay SDC views."
     )
-    parser.add_argument(
-        "project", type=Path, help="JSON configuration, paths relative to this file"
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument(
+        "project", nargs="?", type=Path, help="JSON configuration with file-relative paths"
     )
+    source.add_argument("--netlist", type=Path, help="Mapped Verilog for a single corner")
+    parser.add_argument(
+        "--no-spef", action="store_true", help="Ignore SPEFs and measure with ideal wires"
+    )
+    direct = parser.add_argument_group("single-corner options for --netlist")
+    direct.add_argument("--top", help="Top module and generated macro name")
+    direct.add_argument("--clock", action="append", help="Input clock pin, repeat for more")
+    direct.add_argument(
+        "--lib", type=Path, action="append", help="Cell Liberty at this PVT, repeat for more"
+    )
+    direct.add_argument("--spef", type=Path, help="Flat or parent SPEF")
+    direct.add_argument("--tile-dir", type=Path, help="Directory of mapped tile views")
+    direct.add_argument("--tile-rc", help="Extraction name for discovered tiles (default nom)")
+    direct.add_argument(
+        "--require-tile-spef", action="store_true", help="Require RC for every discovered type"
+    )
+    direct.add_argument(
+        "--no-tile-spef", action="store_true", help="Discover tile netlists only, keeping parent RC"
+    )
+    direct.add_argument(
+        "--sample-register",
+        metavar="CELL",
+        help="Opt into sampled registered paths only. Active combinational bypasses are excluded.",
+    )
+    direct.add_argument("--paths-per-pin", type=int, help="Nearby endpoint count, default 2")
+    direct.add_argument(
+        "--register-tie",
+        action="append",
+        default=[],
+        metavar="PIN=VALUE",
+        help="Tie a control on isolated register copies",
+    )
+    direct.add_argument("--static", action="append", help="Untimed pin, repeat for more")
+    direct.add_argument("--clock-tree", action="store_true", help="Emit clock insertion tables")
+    direct.add_argument("--no-pulse", action="store_true", help="Skip minimum pulse measurements")
     parser.add_argument("-o", "--output", type=Path, required=True, help="New or empty destination")
     parser.add_argument(
         "-c", "--corner", action="append", dest="corners", help="Select a view, repeat for more"
@@ -97,15 +247,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--adapter", type=Path, help="Run a trusted Python provider package in this directory"
     )
     args = parser.parse_args(argv)
-    if args.mode and len(args.mode) > 1:
-        parser.error("Choose one --mode per release")
     try:
-        project = Project.load(
-            args.project,
-            sta=args.sta,
-            mode=args.mode[0] if args.mode else None,
-            cases=CaseAnalysis.parse(args.case),
-        )
+        project = _project(args)
         provider = _provider(args.adapter) if args.adapter else None
         api = Characterizer(project, provider, jobs=args.jobs)
         result = api.generate(args.output, corners=tuple(args.corners) if args.corners else None)

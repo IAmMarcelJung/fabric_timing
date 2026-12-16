@@ -131,7 +131,7 @@ def check_view(tmp_path: Path, model: Assembly, checks: str, *, original: bool =
         Combined OpenSTA log after verifying completion without warnings.
     """
     if not Workspace.sta.exists() or not Workspace.typical_lib.is_file():
-        pytest.skip("Workspace OpenSTA and CMOS5L standard cells are required")
+        pytest.skip("OpenSTA and CMOS5L standard cells are required")
     flat, merged = (model.netlist, model.spef) if original else model.build(tmp_path / "view")
     read_rc = f"read_spef {{{merged}}}" if merged else ""
     script = tmp_path / "check.tcl"
@@ -145,7 +145,7 @@ puts DONE
 exit
 """)
     run = subprocess.run(
-        [Workspace.sta, "-no_init", "-no_splash", "-exit", script],
+        [Workspace.sta, "-no_init", "-no_splash", "-exit", script.name],
         cwd=tmp_path,
         check=False,
         text=True,

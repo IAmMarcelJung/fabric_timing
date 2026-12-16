@@ -43,7 +43,7 @@ class Stitcher:
         self.networks: dict[str, Network] = {}
         self.contacts: dict[BitKey, str] = {}
         self.matched: set[BitKey] = set()
-        self.parent_nets: set[str] = set()
+        self.extracted: dict[str, set[str]] = {}
 
     def write(self, path: Path) -> None:
         """Resolve contacts, validate coverage and emit a flat SPEF.
@@ -87,16 +87,16 @@ class Stitcher:
             A local net is undeclared or an extracted terminal disagrees
             with its Verilog binding.
         """
-        valid = {bit for name in module.widths for bit in module.bits(name)}
+        ids = self.design.local_ids[module.name]
+        routed = self.extracted.setdefault(module.name, set())
         pins = module.port_bits()
         for fragment in self.design.fragments[module.name]:
-            if fragment.name not in valid:
+            if fragment.name not in ids:
                 raise ValueError(f"{module.name}: unknown SPEF net {fragment.name}")
             net = self.design.net(owner, fragment.name)
             if net in ("1'b0", "1'b1"):
                 continue
-            if not owner:
-                self.parent_nets.add(fragment.name)
+            routed.add(ids[fragment.name])
             if net not in self.networks:
                 self.networks[net] = Network(net)
             network = self.networks[net]
@@ -147,7 +147,9 @@ class Stitcher:
             self.matched.add((owner, node))
             return self.contacts[owner, node]
         bit = self.design.bonds.get((owner, node))
-        if bit in self.parent_nets:
+        if bit in self.design.parent_ids and (
+            self.design.parent_ids[bit] in self.extracted[self.design.top.name]
+        ):
             raise ValueError(f"Parent SPEF misses {owner}:{node} on {bit}")
         return self._ideal(network, owner, node)
 
@@ -204,11 +206,42 @@ class Stitcher:
         label = self.design.cells[owner, inst]
         return network.terminal(f"{label}:{pin}", "*I", direction)
 
+    def _ideal_ports(self) -> dict[BitKey, tuple[str, str]]:
+        """Attach unextracted tile wires to their available parent contacts.
+
+        Returns
+        -------
+        dict
+            First contact and direction by tile instance and local wire.
+            Multiple ports on a passive feedthrough are joined with zero
+            ohms only when the tile omitted that entire local net.
+        """
+        contacts: dict[BitKey, tuple[str, str]] = {}
+        for owner, module in self.design.modules.items():
+            if not owner:
+                continue
+            ids = self.design.local_ids[module.name]
+            for pin, direction in self.design.pin_directions[module.name].items():
+                if ids[pin] in self.extracted[module.name]:
+                    continue
+                net = self.design.net(owner, pin)
+                if net not in self.networks:
+                    continue
+                network = self.networks[net]
+                target = self._port(network, owner, pin, direction)
+                key = owner, ids[pin]
+                anchor, prior = contacts.setdefault(key, (target, direction))
+                if anchor != target:
+                    network.resistors.append((anchor, target, 0.0))
+                if prior != direction:
+                    contacts[key] = anchor, "B"
+        return contacts
+
     def _attach_unrouted(self) -> None:
         """Keep known loads on ideal wires or at the boundary of an unrouted tile.
 
-        A missing terminal in an extracted module is an error. When there is
-        no extraction, join its leaf pin to the shared contact with zero ohms.
+        A missing terminal in an extracted local net is an error. An absent
+        local net can still join the adjacent extracted wire with zero ohms.
 
         Raises
         ------
@@ -219,6 +252,7 @@ class Stitcher:
         for bit, direction in self.design.external.items():
             if bit in self.networks and bit not in self.networks[bit].terminals:
                 self.networks[bit].terminal(bit, "*P", direction)
+        ports = self._ideal_ports()
         for (owner, inst), label in self.design.cells.items():
             module = self.design.modules[owner]
             for pin, bits in module.instances[inst].connections.items():
@@ -227,17 +261,17 @@ class Stitcher:
                     terminal = f"{label}:{pin}"
                     if net not in self.networks or terminal in self.networks[net].terminals:
                         continue
-                    if self.design.fragments[module.name] or (
-                        owner and bit not in self.design.pin_directions[module.name]
+                    local = self.design.local_ids[module.name][bit]
+                    if local in self.extracted[module.name] or (
+                        owner and (owner, local) not in ports
                     ):
                         raise ValueError(f"{net}: missing SPEF pin {terminal}")
                     network = self.networks[net]
-                    target = self.contacts.get((owner, bit))
-                    if target is None:
-                        target = self._ideal(network, owner, bit)
-                    self.matched.add((owner, bit))
-                    # The directions of bare top cells come from Liberty.
-                    direction = self.design.pin_directions[module.name][bit] if owner else "B"
+                    if owner:
+                        target, direction = ports[owner, local]
+                    else:
+                        # The directions of bare top cells come from Liberty.
+                        target, direction = self._ideal(network, owner, bit), "B"
                     network.terminal(terminal, "*I", direction)
                     network.resistors.append((target, terminal, 0.0))
 

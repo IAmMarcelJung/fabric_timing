@@ -4,7 +4,7 @@
 redirect a still-active strobe.** In this zero-delay RTL test the observed
 frame 1 latch briefly stored frame 0's data. Its own payload restored the
 correct value. All six sequences completed 59 writes and finished with the
-two observed bits correct. See the [run transcript](../../../../output/configuration/protocol.txt).
+two observed bits correct. The table below gives the observed sequence.
 
 The [testbench](config_protocol_tb.sv) drives the actual AXI-Lite manager
 with AW and W valid together and BREADY high. It tests CONFIG_DATA at
@@ -49,8 +49,9 @@ uv run python examples/owas/configuration/check_protocol.py
 uv run pytest -q tests/integration/test_config_protocol.py
 ```
 
-The runner verifies [eleven source hashes](rtl.sha256) for subsystem
-`67c129d` and fabric `b907341` under `projects/project16/work/subsystem`.
-Use `--subsystem PATH` with the first command for an identical checkout
-elsewhere. Compilation runs in a temporary directory. The pytest check
-skips when the tools or source files are unavailable.
+The runner stages the [bundled RTL](protocol_rtl.zip) and verifies all
+[eleven source hashes](rtl.sha256). See the [source notices](rtl_sources.md).
+Use `--subsystem PATH` with the first command to supply a matching checkout.
+Compilation and simulation run in a temporary directory. The simulation test
+skips when the tools are unavailable. A separate test checks the bundled
+sources without Verilator.

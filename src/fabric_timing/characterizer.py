@@ -7,6 +7,7 @@ after all requested corners agree on the interface and pass readback.
 from __future__ import annotations
 
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 
 from fabric_timing.configuration.settings import Corner, Project
@@ -17,6 +18,7 @@ from fabric_timing.export.readback import check
 from fabric_timing.export.sdc import loader
 from fabric_timing.measurement.context import Context, Provider
 from fabric_timing.measurement.structural import Structural
+from fabric_timing.programmable.mapped_routes import ProgrammableProvider
 
 
 class Characterizer:
@@ -49,10 +51,22 @@ class Characterizer:
         """
         if jobs < 1:
             raise ValueError("jobs must be positive")
+        if project.sampling is not None:
+            if provider is not None:
+                raise ValueError("Choose either sampling or an external provider")
+            provider = ProgrammableProvider(project.sampling)
         if provider is None:
             if project.fabric.source is not None:
                 raise ValueError("An external source requires an explicit provider")
             provider = Structural()
+        if project.fabric.source is not None and not project.use_spef:
+            keys = getattr(provider, "parasitic_inputs", None)
+            if keys is None:
+                raise ValueError("This provider does not declare how to omit its SPEF inputs")
+            # External providers own their file vocabulary. Never guess which
+            # application paths name optional RC data.
+            source = {k: v for k, v in project.fabric.source.items() if k not in keys}
+            project = replace(project, fabric=replace(project.fabric, source=source))
         self.project = project
         self.provider = provider
         self.jobs = jobs
@@ -74,6 +88,10 @@ class Characterizer:
         Model
             Interface on the project's grid with validated arcs and limits.
         """
+        if not self.project.use_spef:
+            corner = replace(corner, spef=None, tile_spefs={})
+        if corner.tile_spefs and not getattr(self.provider, "supports_tile_spefs", False):
+            raise ValueError("This provider does not support per-corner tile_spefs")
         work = Path(work).resolve()
         reports = Path(reports).resolve()
         work.mkdir(parents=True, exist_ok=True)
@@ -83,6 +101,8 @@ class Characterizer:
         if result.name != self.project.fabric.top or result.grid != self.project.grid:
             raise ValueError("Wrong top or sweep returned by measurement provider")
         result.validate(self.project.fabric.clocks, self.project.max_transition_ns)
+        if not self.project.use_spef:
+            result.details["spef_disabled"] = True
         save_measurement(result, reports, self.project.max_transition_ns)
         return result
 

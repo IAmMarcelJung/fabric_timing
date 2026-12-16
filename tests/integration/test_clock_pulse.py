@@ -77,8 +77,9 @@ def _design(tmp_path: Path, buffer: str = "assign ci = C;") -> PulseAnalyzer:
     PulseAnalyzer
         An analyzer using the nominal library and the local OpenSTA binary.
     """
-    if not Workspace.sta.is_file() or not Workspace.typical_lib.is_file():
-        pytest.skip("OpenSTA and the nominal CMOS5L standard cells are required")
+    if not Workspace.sta.is_file():
+        pytest.skip("OpenSTA unavailable")
+    assert Workspace.typical_lib.is_file(), "Missing bundled nominal CMOS5L standard cells"
     netlist = tmp_path / "direct.v"
     netlist.write_text(
         f"""module direct(C, D, Q);

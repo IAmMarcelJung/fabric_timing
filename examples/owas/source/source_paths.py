@@ -4,12 +4,15 @@ The input files define topology and parasitics. All cell loads and path
 measurements use the libraries supplied for the current process corner.
 """
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, fields
 from pathlib import Path
 
-from examples.owas.source.fixture_writer import FixtureWriter
+from examples.owas.source.physical_data import content_digest, tile_file
 from examples.owas.source.recovered_design import OwasBuild
+from examples.owas.source.wire_stitching import Extraction
+from fabric_timing.export.artifacts import digest
+from fabric_timing.programmable.fixture_writer import FixtureWriter
 
 
 @dataclass(frozen=True)
@@ -18,21 +21,26 @@ class OwasSource:
 
     Attributes
     ----------
-    top_netlist, top_lef, top_spef : Path
-        Routed top-level Verilog, macro abstract and extracted interconnect.
-    tile_spefs, tiles : Path
-        Directories of nominal tile SPEFs and GDS connectivity records.
-    selection, routes : Path
-        First-register candidates and saved programmable gate sequences.
+    top_netlist, top_lef : Path
+        Routed top-level Verilog and macro abstract.
+    tiles : Path
+        Directory of recovered GDS connectivity records.
+    top_spef, tile_spefs : Path or None
+        Top extraction and directory of nominal tile extractions. Omitting
+        either setting requests ideal wires at that level unless overridden.
+    routes : Path
+        Saved programmable gate sequences.
+    selection : Path or None
+        Optional saved candidate register indices. Derive them when omitted.
     """
 
     top_netlist: Path
     top_lef: Path
-    top_spef: Path
-    tile_spefs: Path
     tiles: Path
-    selection: Path
     routes: Path
+    selection: Path | None = None
+    top_spef: Path | None = None
+    tile_spefs: Path | None = None
 
     @classmethod
     def from_dict(cls, config: Mapping[str, str | Path] | None, base: Path) -> "OwasSource":
@@ -41,7 +49,7 @@ class OwasSource:
         Parameters
         ----------
         config : Mapping[str, str | Path] or None
-            Source section of the project. Every field must name an input.
+            Source section of the project. Selection and SPEF fields are optional.
         base : Path
             Starting directory for any relative paths.
 
@@ -52,8 +60,13 @@ class OwasSource:
         """
         inputs: dict[str, Path] = {}
         config = config or {}
+        unknown = config.keys() - {field.name for field in fields(cls)}
+        if unknown:
+            raise ValueError(f"Unknown OWAS source paths: {sorted(unknown)}")
         for field in fields(cls):
             name = field.name
+            if name not in config and field.default is None:
+                continue
             if not isinstance(config.get(name), (str, Path)) or not config[name]:
                 raise ValueError(f"OWAS source requires a path for {name}")
             path = (base / Path(config[name]).expanduser()).resolve()
@@ -65,7 +78,37 @@ class OwasSource:
             inputs[name] = path
         return cls(**inputs)
 
-    def build(self, libraries: tuple[Path, ...], work: Path) -> OwasBuild:
+    def fingerprints(self, tiles: Iterable[str]) -> dict[str, str]:
+        """Identify the physical design and route catalogue used by this run.
+
+        Parameters
+        ----------
+        tiles : iterable of str
+            Placed tile types whose recovered records contributed to the model.
+
+        Returns
+        -------
+        dict of str to str
+            Original input names and SHA-256 values for the release manifest.
+            The historical route catalogue was already distributed as gzip,
+            so its digest continues to identify that exact file.
+        """
+        sources = [self.top_netlist, self.top_lef]
+        if self.selection is not None:
+            sources.append(self.selection)
+        sources.extend(tile_file(self.tiles, f"{name}.json") for name in sorted(tiles))
+        hashes = {path.name.removesuffix(".gz"): content_digest(path) for path in sources}
+        hashes[self.routes.name] = digest(self.routes)
+        return hashes
+
+    def build(
+        self,
+        libraries: tuple[Path, ...],
+        work: Path,
+        *,
+        top_override: Path | None = None,
+        tile_overrides: Mapping[str, Path] | None = None,
+    ) -> OwasBuild:
         """Verify connectivity and write the boundary and isolated fixtures.
 
         Parameters
@@ -74,12 +117,21 @@ class OwasSource:
             Liberty files for a single cell corner.
         work : Path
             Destination for Verilog, SPEF, pin loads and path metadata.
+        top_override : Path or None, optional
+            Replacement extraction for top routing.
+        tile_overrides : mapping of str to Path or None, optional
+            Replacement extractions by placed tile type.
 
         Returns
         -------
         OwasBuild
             Linked design with reconstructed boundary-pin capacitances.
         """
-        design = OwasBuild(self, libraries)
-        FixtureWriter(self, design).write(work)
+        design = OwasBuild(
+            self, libraries, top_override=top_override, tile_overrides=tile_overrides
+        )
+        rc = Extraction(design, design.circuit().nets)
+        FixtureWriter(design.circuit(), rc.trees, rc.header, require_wire_caps=rc.tile_rc).write(
+            work
+        )
         return design

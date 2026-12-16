@@ -276,7 +276,12 @@ class PulseAnalyzer:
         return pulse
 
     def characterize(
-        self, slews: tuple[float, ...], *, pulse: bool, tree: bool
+        self,
+        slews: tuple[float, ...],
+        *,
+        pulse: bool,
+        tree: bool,
+        ideal_drivers: frozenset[str] = frozenset(),
     ) -> tuple[_Pulse | None, _Tree | None]:
         """Share each propagated clock graph across the requested measurements.
 
@@ -286,6 +291,9 @@ class PulseAnalyzer:
             Input transitions in ns.
         pulse, tree : bool
             Enable pulse checks and internal clock latency tables independently.
+        ideal_drivers : frozenset of str, optional
+            Flattened terminals confined to deliberately omitted RC views.
+            Unannotated clock drivers outside this set still fail the audit.
 
         Returns
         -------
@@ -320,7 +328,7 @@ class PulseAnalyzer:
             (self.work / f"pulse_{index}.log").write_text(report)
             if self.spef is not None:
                 nodes = set(re.findall(r"^NODE (.+)$", report, re.MULTILINE))
-                missing = unannotated(report) & nodes
+                missing = (unannotated(report) & nodes) - ideal_drivers
                 if missing:
                     raise ValueError(f"SPEF missing clock drivers {sorted(missing)[:5]}")
             sinks = _sinks(report)

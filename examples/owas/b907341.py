@@ -1,7 +1,5 @@
 """Revision and cell-library conventions specific to the nine-column OWAS fabric."""
 
-from collections.abc import Mapping
-from types import MappingProxyType
 from typing import Final
 
 
@@ -38,14 +36,7 @@ class B907341:
 
 
 class Cmos5l:
-    """Describe the cell roles and Liberty table axes used by this fabric.
-
-    Notes
-    -----
-    A timing sense selects which input edges can generate each output
-    edge. XOR with zero preserves its polarity and XOR with one inverts it.
-    A non-unate arc therefore contributes both possible input edges.
-    """
+    """Identify sequential cells and passive loads of this layout."""
 
     register: Final = "sg13cmos5l_dfrbpq_1"
     latch: Final = "latch"
@@ -53,19 +44,3 @@ class Cmos5l:
     dummy_inverter: Final = "sg13cmos5l_inv_16"
     excluded_from_search: Final = frozenset({latch, antenna})
     passive_loads: Final = frozenset({dummy_inverter, antenna})
-
-    delay_template: Final = "TIMING_DELAY_7x7ds1"
-    constraint_template: Final = "CONSTRAINT_4x4"
-    axes: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
-        {
-            delay_template: ("input_net_transition", "total_output_net_capacitance"),
-            constraint_template: ("constrained_pin_transition", "related_pin_transition"),
-        }
-    )
-    inversions: Final[Mapping[str, tuple[int, ...]]] = MappingProxyType(
-        {
-            "positive_unate": (0,),
-            "negative_unate": (1,),
-            "non_unate": (0, 1),
-        }
-    )

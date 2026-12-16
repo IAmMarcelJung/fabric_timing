@@ -10,14 +10,16 @@ def load(path: Path) -> str:
     Parameters
     ----------
     path : Path
-        Text file to read. A ``.gz`` suffix selects gzip decompression.
+        Text file to read. Gzip streams are recognized by their magic
+        bytes even when a supplied view lacks the ``.gz`` suffix.
 
     Returns
     -------
     str
         Complete file contents as decoded text.
     """
-    if path.suffix == ".gz":
-        with gzip.open(path, "rt") as fp:
-            return fp.read()
+    with path.open("rb") as stream:
+        if stream.peek(2).startswith(b"\x1f\x8b") or path.suffix == ".gz":
+            with gzip.open(stream, "rt") as fp:
+                return fp.read()
     return path.read_text()

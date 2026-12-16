@@ -306,8 +306,15 @@ class Writer:
         folder = root / self.corner.name
         folder.mkdir(exist_ok=True, parents=True)
         prefix = folder / f"{self.model.name}_interface"
-        prefix.with_suffix(".lib").write_text("\n".join(self._lib()) + "\n")
-        prefix.with_suffix(".sdc").write_text(minima(self.project, self.model, self.corner))
+        lib = "\n".join(self._lib()) + "\n"
+        sdc = minima(self.project, self.model, self.corner)
+        if self.project.sampling is not None:
+            # Keep the scope visible even if the two timing files travel alone.
+            note = "Sampled registered paths only. Combinational bypasses are excluded."
+            lib = f"/* {note} */\n{lib}"
+            sdc = f"# {note}\n{sdc}"
+        prefix.with_suffix(".lib").write_text(lib)
+        prefix.with_suffix(".sdc").write_text(sdc)
         return dict(
             pins=len(self.model.pins),
             arcs=sum(len(p.arcs) for p in self.model.pins.values()),

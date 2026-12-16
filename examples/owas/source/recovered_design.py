@@ -7,15 +7,14 @@ placement or to the same layout after instance renumbering.
 
 from __future__ import annotations
 
-import gzip
 import json
 from collections import defaultdict
+from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, NotRequired, TypedDict
+from typing import TYPE_CHECKING
 
 from examples.owas.b907341 import B907341, Cmos5l
 from examples.owas.source.layout_inputs import (
-    CellPins,
     Connections,
     Instances,
     Ports,
@@ -26,74 +25,15 @@ from examples.owas.source.layout_inputs import (
     layout,
     require,
 )
+from examples.owas.source.parasitic_inputs import Parasitics
+from examples.owas.source.physical_data import payload, tile_file
+from fabric_timing.programmable.endpoint_graph import EndpointGraph, Route, Selection
+from fabric_timing.programmable.liberty_tables import CellPins
+from fabric_timing.programmable.minimum_search import RegisterCell
+from fabric_timing.programmable.route_circuit import RouteCircuit
 
 if TYPE_CHECKING:
     from examples.owas.source.source_paths import OwasSource
-
-
-class Selection(TypedDict):
-    """Saved reachability data indexed by the sorted register names.
-
-    Attributes
-    ----------
-    candidates : dict[str, list[int]]
-        First reachable registers for each functional port.
-    selected : list[str]
-        Boundary fixture nets, including the clock tree.
-    clock_nets : list[str]
-        Nets reachable from UserCLK before any sequential element.
-    """
-
-    candidates: dict[str, list[int]]
-    selected: list[str]
-    clock_nets: list[str]
-
-
-class Step(TypedDict):
-    """One named input-to-output gate arc and its incident flat nets.
-
-    Notes
-    -----
-    Both nets are recorded so the importer can check the route against
-    the recovered graph without trusting the gate order alone.
-    """
-
-    instance: str
-    cell: str
-    input: str
-    output: str
-    in_net: str
-    out_net: str
-
-
-class Route(TypedDict):
-    """Path through the programmable fabric in data propagation order.
-
-    Attributes
-    ----------
-    pin : str
-        External port name.
-    ff : str
-        Physical register at the other end.
-    capture : bool
-        True for an input terminating at D, false for an output launched at Q.
-    steps : list[Step]
-        Combinational gates between the two endpoints.
-    source : list[str]
-        Route selection methods that produced this chain.
-    id : str
-        Stable identifier for the sampled route.
-    out_wire_pf : float, optional
-        Recomputed output wire load, present only for launch paths.
-    """
-
-    pin: str
-    ff: str
-    capture: bool
-    steps: list[Step]
-    source: list[str]
-    id: str
-    out_wire_pf: NotRequired[float]
 
 
 class OwasBuild:
@@ -111,6 +51,8 @@ class OwasBuild:
         Direction of every port with selectable paths to multiple registers.
     input_caps : dict[str, float]
         Physical port capacitances in pF, filled during extraction.
+    parasitics : Parasitics
+        Wire inputs resolved against the placed tile types for this corner.
     """
 
     ports: Ports
@@ -135,8 +77,16 @@ class OwasBuild:
     clock_nets: set[str]
     routes: list[Route]
     input_caps: dict[str, float]
+    parasitics: Parasitics
 
-    def __init__(self, source: OwasSource, libraries: tuple[Path, ...]) -> None:
+    def __init__(
+        self,
+        source: OwasSource,
+        libraries: tuple[Path, ...],
+        *,
+        top_override: Path | None = None,
+        tile_overrides: Mapping[str, Path] | None = None,
+    ) -> None:
         """Link the selected cell corner to this recovered topology.
 
         Parameters
@@ -145,6 +95,8 @@ class OwasBuild:
             Layout, endpoint and route inputs for b907341.
         libraries : tuple[Path, ...]
             PDK libraries supplying gate directions and pin loads.
+        top_override, tile_overrides : Path and mapping of str to Path, optional
+            Top and per-type extractions chosen for the current corner.
         """
         self.ports, self.top, self.area = layout(source.top_netlist, source.top_lef)
         require(
@@ -152,13 +104,15 @@ class OwasBuild:
             "Unexpected b907341 tile wiring",
         )
         self.tiles = {
-            typ: json.loads((source.tiles / f"{typ}.json").read_text())
+            typ: json.loads(payload(tile_file(source.tiles, f"{typ}.json")))
             for typ in sorted({t for t, _ in self.top.values()})
         }
         require(
             fingerprint(self.tiles) == B907341.tiles_sha256,
             "Unrecognized b907341 tile connectivity",
         )
+        # Reject unknown or incomplete RC selections before expanding the graph.
+        self.parasitics = Parasitics.select(source, self.tiles.keys(), top_override, tile_overrides)
         used = {c for t in self.tiles.values() for c, _ in t["cells"].values()}
         self.meta = cell_pins(libraries, used)
         self.alias = {}
@@ -173,15 +127,11 @@ class OwasBuild:
             for cell, pins in tile["cells"].values():
                 require(self.meta[cell].keys() == pins.keys(), f"Library pin mismatch for {cell}")
         self._flatten()
-        self._select(json.loads(source.selection.read_text()))
-        with (
-            gzip.open(source.routes, "rt")
-            if source.routes.suffix == ".gz"
-            else source.routes.open()
-        ) as fp:
-            self.routes = json.load(fp)
-        self._check_routes()
+        selection = json.loads(payload(source.selection)) if source.selection is not None else None
+        self._select(selection)
+        self.routes = json.loads(payload(source.routes))
         self.input_caps = {}
+        self._check_routes()
 
     def canonical(self, net: str) -> str:
         """Trace a continuous clock conductor through its passive crossings.
@@ -274,14 +224,20 @@ class OwasBuild:
                 f"Bad contact count on {p}",
             )
 
-    def _select(self, spec: Selection) -> None:
+    def _select(self, spec: Selection | None) -> None:
         """Separate fixed register interfaces from programmable paths.
 
         Parameters
         ----------
-        spec : Selection
-            Saved reachability and the fixed boundary nets for this layout.
+        spec : Selection or None
+            Optional previously saved reachability. If absent, derive it
+            from the recovered wiring with the package graph traversal.
         """
+        if spec is None:
+            graph = EndpointGraph(self.cells, self.meta, self.ffs, closed_cells=(Cmos5l.latch,))
+            spec = graph.discover(
+                self.data, (B907341.clock,), forwarded=self.clocks, controls=("RESET_B",)
+            ).selection()
         require(
             fingerprint(spec) == B907341.selection_sha256,
             "Stale b907341 register selection or topology",
@@ -301,50 +257,35 @@ class OwasBuild:
         require(
             all(ps["CLK"] in self.clock_nets for ps in self.ffs.values()), "Missing register tap"
         )
-        for pin, ff in self.direct.items():
-            end = self.ffs[ff]["D" if self.data[pin] == "input" else "Q"]
-            require(end == pin, f"{pin}: no longer directly connected to {ff}")
+
+    def circuit(self) -> RouteCircuit:
+        """Map this layout's clock and cell conventions into the timing API.
+
+        Returns
+        -------
+        RouteCircuit
+            Shared graph, selected routes and physical port loads.
+        """
+        return RouteCircuit(
+            top=B907341.top,
+            pins=self.pins,
+            data=self.data,
+            cells=self.cells,
+            meta=self.meta,
+            ffs=self.ffs,
+            register=RegisterCell(Cmos5l.register, ignored_cells=Cmos5l.excluded_from_search),
+            register_clocks=dict.fromkeys(self.registers, B907341.clock),
+            forwarded=dict.fromkeys(self.clocks, B907341.clock),
+            selected=self.selected,
+            direct=self.direct,
+            candidates=self.candidates,
+            routes=self.routes,
+            receiver_cap=self.receiver_cap,
+            input_caps=self.input_caps,
+            ties={"RESET_B": 1},
+            area=self.area,
+        )
 
     def _check_routes(self) -> None:
-        """Verify endpoints and every gate arc before copying any path.
-
-        Raises
-        ------
-        ValueError
-            For broken connectivity, loops, duplicates or missing pin coverage.
-        """
-        identities = set()
-        for route in self.routes:
-            pin, ff, capture = route["pin"], route["ff"], route["capture"]
-            require(
-                pin in self.programmable and ff in self.candidates[pin],
-                f"{pin}: invalid programmable register {ff}",
-            )
-            require(capture == (self.data[pin] == "input"), f"{pin}: direction changed")
-            steps = route["steps"]
-            identity = (pin, ff, tuple((s["instance"], s["input"], s["output"]) for s in steps))
-            require(steps and identity not in identities, f"{pin}: duplicate or empty route")
-            identities.add(identity)
-            net = pin if capture else self.ffs[ff]["Q"]
-            seen = {net}
-            for step in steps:
-                inst, src, dst = step["instance"], step["input"], step["output"]
-                require(inst in self.cells, f"{pin}: missing gate {inst}")
-                cell, ports = self.cells[inst]
-                require(
-                    cell == step["cell"]
-                    and cell not in (Cmos5l.register, Cmos5l.latch)
-                    and ports.get(src) == net == step["in_net"]
-                    and ports.get(dst) == step["out_net"]
-                    and self.meta[cell][src][0] == "input"
-                    and self.meta[cell][dst][0] == "output",
-                    f"{pin}: wrong arc at {inst}",
-                )
-                net = ports[dst]
-                require(net not in seen, f"{pin}: route contains a loop")
-                seen.add(net)
-            require(net == (self.ffs[ff]["D"] if capture else pin), f"{pin}: incorrect endpoint")
-            route.pop("out_wire_pf", None)  # Recompute from the supplied extraction.
-        require(
-            {r["pin"] for r in self.routes} == self.programmable.keys(), "Incomplete route coverage"
-        )
+        """Check the saved paths against the recovered graph before extraction."""
+        self.circuit().check_routes()

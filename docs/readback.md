@@ -1,20 +1,29 @@
 # OWAS release readback
 
-Run the integration check from the `fabric_timing` project directory after building all three
-revision 3 views.
+From the repository root, build all three views into a new directory and
+check them with an independent OpenSTA run. If a complete release already
+exists, run only the second command.
 
 ```sh
-python3 examples/owas/validation/verify_release.py --release ../output/revision3 --work ../.work/readback
+uv run fabric-timing examples/owas/owas_project.json --adapter examples/owas -j 6 -o out/owas
+python3 examples/owas/validation/verify_release.py
 ```
 
-The example uses Python 3.11 or newer, the standard library and OpenSTA 3.1.
-It reads the executable, physical eFPGA port list and matching CMOS5L standard
-cell paths from `examples/owas/owas_project.json`. It reads each corner's
+The check uses Python 3.11 or newer, the standard library and OpenSTA 3.1.
+Supply `--sta /path/to/sta`, set the `STA` environment variable or put
+`sta` on `PATH`, in that order of precedence. Paths passed on the command
+line are relative to the current directory. The physical eFPGA port list
+and matching CMOS5L standard cells come from the paths in the bundled
+[OWAS project](../examples/owas/owas_project.json).
+
+The checker reads `--release` (default `out/owas`). It needs each corner's
 `eFPGA_interface.lib`, `eFPGA_interface.sdc`, the shared `apply_corners.tcl`
 and the measurement records under `reports/<corner>/model.json.gz`.
+The compact Liberty and SDC pairs alone lack those reference measurements.
 The generated wrappers, Tcl scripts, logs and `comparison.csv` stay in
-`--work`. A successful run ends with `PASS`. Each CSV row includes the case,
-pin, edge, quantity and expected, observed and absolute error values in ns.
+`--work` (default `out/readback`), outside the release. A successful run
+ends with `PASS`. Each CSV row includes the case, pin, edge, quantity and
+expected, observed and absolute error values in ns.
 
 ## What the two single-corner cases exercise
 
@@ -67,3 +76,35 @@ saved measurement tables with a 0.00003 ns numerical tolerance. This tests
 file generation, corner selection and OpenSTA propagation. Physical extraction,
 analog waveform accuracy and timing for a particular programmed design need
 separate validation.
+
+## Optional historical comparisons
+
+These two checks use external archives. Neither is required to generate
+or validate the current model. Set `R2` to an extracted baseline containing
+the `slow`, `typ` and `fast` Liberty and SDC pairs for revision 2.
+
+```sh
+python3 examples/owas/validation/compare_revisions.py --r2 "$R2"
+python3 examples/owas/validation/check_parent.py --r2 "$R2" --archive "$ARCHIVE"
+```
+
+Both commands accept `--release` (default `out/owas`). The first compares
+the timing values on the shared grid and reports output load changes to
+`--csv` (default `out/comparison.csv`). It runs without a simulator.
+
+The second check also requires the archived parent implementation. Point
+`ARCHIVE` at a directory containing these two snapshots.
+
+- `subsystem/MACROS/efpga_subsystem_top/views` contains the parent netlist in
+  `nl/` and the nominal compressed SPEF in `spef/nom/`.
+- `review_dev` contains the archived constraints under
+  `librelane/efpga_subsystem_top/` and three nominal Liberty views for each
+  of `MACROS/act_bank_container` and `MACROS/psum_requant_container`.
+
+The parent replay uses the same OpenSTA selection as the release check.
+It writes six logs and their path reports under `runs/` in `--work`
+(default `out/parent`), alongside `timing.csv`, `violations.csv`,
+`sha256.json` and a summary. It checks the archived exceptions and all
+630 minimum-delay pairs in each view. This historical netlist leaves
+840 drivers unannotated, including eight forwarded clocks. Its slack
+comparison cannot establish signoff on a current layout.

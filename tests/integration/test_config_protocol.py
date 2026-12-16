@@ -4,7 +4,24 @@ from pathlib import Path
 
 import pytest
 
-from examples.owas.configuration.check_protocol import check
+from examples.owas.configuration.check_protocol import check, inputs, unpack
+
+
+def test_bundled_rtl(tmp_path: Path) -> None:
+    """Check all eleven bundled files independently of the simulator.
+
+    Parameters
+    ----------
+    tmp_path : Path
+        Temporary copy of the bundled sources for integrity checks.
+    """
+    folder = unpack(tmp_path)
+    sources = inputs(folder)
+    assert len(set(sources)) == 11
+    assert all(p.is_relative_to(folder) for p in sources)
+    sources[0].write_bytes(b"modified")
+    with pytest.raises(ValueError, match="differs from the pinned"):
+        inputs(folder)
 
 
 @pytest.mark.real

@@ -1,5 +1,4 @@
 {
-  "sta": "../../../../../sta",
   "period_ns": 10.0,
   "max_transition_ns": 0.8,
   "fabric": {
@@ -19,7 +18,7 @@
   "corners": {
     "typ": {
       "libraries": [
-        "../../../../../IHP-Open-PDK/ihp-sg13cmos5l/libs.ref/sg13cmos5l_stdcell/lib/sg13cmos5l_stdcell_typ_1p20V_25C.lib"
+        "../libraries/sg13cmos5l_stdcell_typ_1p20V_25C.lib"
       ]
     }
   },

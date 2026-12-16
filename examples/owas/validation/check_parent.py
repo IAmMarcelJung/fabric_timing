@@ -6,21 +6,17 @@ checks and worst slacks. It does not rerun routing or clock tree synthesis.
 
 import argparse
 import csv
-import hashlib
 import json
-import os
-import subprocess
 import sys
 from collections.abc import Iterable
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import TypeAlias
 
 # Direct script entry must expose the same package root as python -m.
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from examples.owas.validation.owas_paths import OwasPaths
+from examples.owas.validation.parent_replay import ParentReplay
 from examples.owas.validation.parent_reports import (
     Check,
     ParentSpec,
@@ -30,109 +26,16 @@ from examples.owas.validation.parent_reports import (
     validate,
 )
 
-Case: TypeAlias = tuple[str, Path, str]
 
-
-def prepare() -> None:
-    """Replace only the embedded fabric SDC include in a scratch copy.
-
-    Raises
-    ------
-    ValueError
-        If the archived constraints lack a unique fabric include. Editing a
-        second include could silently change the parent timing assumptions.
-    """
-    OwasPaths.scratch.mkdir(parents=True, exist_ok=True)
-    sdc = OwasPaths.constraints.read_text()
-    old = "source [file join [file dirname [info script]] eFPGA_interface eFPGA_interface.sdc]"
-    if sdc.count(old) != 1:
-        raise ValueError(f"Unexpected fabric SDC inclusion in {OwasPaths.constraints}")
-    (OwasPaths.scratch / "parent.sdc").write_text(sdc.replace(old, "source $::env(PAIR).sdc"))
-
-
-def run(case: Case) -> None:
-    """Analyze one release and PVT in an isolated OpenSTA process.
-
-    Parameters
-    ----------
-    case : Case
-        Revision label, release directory and process, voltage and temperature view.
-    """
-    rev, directory, view = case
-    corner = view.split("_")[0]
-    pair = directory / corner / "eFPGA_interface"
-    work = OwasPaths.scratch / f"{rev}_{corner}"
-    work.mkdir(exist_ok=True)
-    env = dict(
-        os.environ,
-        VIEW=view,
-        P16_ARCHIVE=str(OwasPaths.archive),
-        PAIR=str(pair),
-        STD_LIB=str(OwasPaths.standard / f"sg13cmos5l_stdcell_{view}.lib"),
-    )
-    log = work / "sta.log"
-    print("Starting", work.name, flush=True)
-    with log.open("w") as stream:
-        result = subprocess.run(
-            [
-                OwasPaths.root / "sta",
-                "-no_init",
-                "-no_splash",
-                "-exit",
-                OwasPaths.validation / "parent_paths.tcl",
-            ],
-            cwd=work,
-            env=env,
-            stdout=stream,
-            stderr=subprocess.STDOUT,
-            check=False,
-        )
-    text = log.read_text()
-    if result.returncode or "PARENT_DONE" not in text or "Error:" in text:
-        raise RuntimeError(f"OpenSTA failed in {work}: {text[-400:]}")
-    print("Complete", work.name, flush=True)
-
-
-def cases(r3: Path) -> list[Case]:
-    """Pair the archived baseline and candidate for each library corner.
-
-    Parameters
-    ----------
-    r3 : Path
-        Candidate release root containing slow, typical and fast views.
-
-    Returns
-    -------
-    list[Case]
-        Revision, release directory and PVT view in report order, with
-        the archived baseline first at each corner.
-    """
-    return [
-        (v, release, view)
-        for view in ParentSpec.views
-        for v, release in (("r2", OwasPaths.previous), ("r3", r3))
-    ]
-
-
-def replay(r3: Path) -> None:
-    """Run all six cases with at most two concurrent OpenSTA processes.
-
-    Parameters
-    ----------
-    r3 : Path
-        Candidate release root used alongside the archived baseline.
-    """
-    sources(r3)  # Fail before any long runs if an archived input or corner is missing.
-    prepare()
-    with ThreadPoolExecutor(2) as pool:
-        list(pool.map(run, cases(r3)))
-
-
-def write_csv(name: str, columns: str, rows: Iterable[Iterable[str | float | int | None]]) -> None:
+def write_csv(
+    folder: Path, name: str, columns: str, rows: Iterable[Iterable[str | float | int | None]]
+) -> None:
     """Write a deterministic CSV below the replay report directory.
 
     Parameters
     ----------
+    folder : Path
+        Output directory for the replay summary.
     name : str
         Output file name.
     columns : str
@@ -140,67 +43,10 @@ def write_csv(name: str, columns: str, rows: Iterable[Iterable[str | float | int
     rows : Iterable of iterables
         Field values in header order. Missing values produce empty fields.
     """
-    with (OwasPaths.report / name).open("w", newline="") as fp:
+    with (folder / name).open("w", newline="") as fp:
         writer = csv.writer(fp, lineterminator="\n")
         writer.writerow(columns.split())
         writer.writerows(rows)
-
-
-def sha(path: Path) -> str:
-    """Hash a replay input without loading the complete file into memory.
-
-    Parameters
-    ----------
-    path : Path
-        Input file, including large netlists and compressed parasitics.
-
-    Returns
-    -------
-    str
-        Hexadecimal SHA-256 digest of the original file bytes.
-    """
-    with path.open("rb") as fp:
-        return hashlib.file_digest(fp, "sha256").hexdigest()
-
-
-def sources(r3: Path) -> dict[str, str]:
-    """Record the exact inputs used for both revisions of the parent replay.
-
-    Parameters
-    ----------
-    r3 : Path
-        Candidate release root, which may be a temporary staging directory.
-
-    Returns
-    -------
-    dict[str, str]
-        SHA-256 hashes keyed by workspace-relative file names. Model paths
-        use the revision label so relocating the candidate leaves keys stable.
-    """
-    parent = OwasPaths.archive / "subsystem/MACROS/efpga_subsystem_top/views"
-    files = [
-        OwasPaths.validation / "check_parent.py",
-        OwasPaths.validation / "owas_paths.py",
-        OwasPaths.validation / "parent_reports.py",
-        OwasPaths.validation / "parent_paths.tcl",
-        OwasPaths.constraints,
-        OwasPaths.root / "sta",
-        parent / "nl/efpga_subsystem_top.nl.v",
-        parent / "spef/nom/efpga_subsystem_top.nom.spef.gz",
-    ]
-    for view in ParentSpec.views:
-        files.append(OwasPaths.standard / f"sg13cmos5l_stdcell_{view}.lib")
-        for sub in ("act_bank_container", "psum_requant_container"):
-            files.append(
-                OwasPaths.archive
-                / f"review_dev/MACROS/{sub}/views/lib/nom_{view}/{sub}__nom_{view}.lib"
-            )
-    hashes = {str(p.relative_to(OwasPaths.root)): sha(p) for p in files}
-    for rev, root, view in cases(r3):
-        for suffix in ("lib", "sdc"):
-            name = f"{view.split('_')[0]}/eFPGA_interface.{suffix}"
-            hashes[f"{rev}/{name}"] = sha(root / name)
-    return hashes
 
 
 def _violation_slack(item: tuple[str, Check]) -> float:
@@ -219,23 +65,23 @@ def _violation_slack(item: tuple[str, Check]) -> float:
     return item[1].slack
 
 
-def summarize(r3: Path) -> None:
+def summarize(replay: ParentReplay) -> None:
     """Validate the archived runs and write path, violation and provenance reports.
 
     Parameters
     ----------
-    r3 : Path
-        Candidate release containing the three Liberty and SDC pairs used by Tcl.
+    replay : ParentReplay
+        Completed baseline and candidate jobs in the report directory.
     """
     summary: list[str] = []
     peaks: list[str] = []
     breaches: list[str] = []
     paths: list[list[str]] = []
     pins: list[Row] = []
-    for rev, root, view in cases(r3):
+    for rev, root, view in replay.cases:
         corner = view.split("_")[0]
         pair = root / corner / "eFPGA_interface"
-        work = OwasPaths.scratch / f"{rev}_{corner}"
+        work = replay.scratch / f"{rev}_{corner}"
         log = (work / "sta.log").read_text()
         warnings = validate(work, log, pair)
         slacks = timing(work, log)
@@ -268,16 +114,22 @@ def summarize(r3: Path) -> None:
             values = groups[group_name]
             fields.append(f"{sum(v.slow for v in values)} / {max(v.peak for v in values):.6f}")
         peaks.append(f"| {rev.upper()} | {corner} | " + " | ".join(fields) + " |")
-    OwasPaths.report.mkdir(parents=True, exist_ok=True)
-    write_csv("timing.csv", "revision corner scope mode slack_ns startpoint endpoint", paths)
+    replay.report.mkdir(parents=True, exist_ok=True)
     write_csv(
+        replay.report,
+        "timing.csv",
+        "revision corner scope mode slack_ns startpoint endpoint",
+        paths,
+    )
+    write_csv(
+        replay.report,
         "violations.csv",
         "revision corner group pin slew_ns sta_slew_violation connected_pf limit_pf raw_excess_ff "
         "sta_cap_violation sta_limit_pf sta_load_pf sta_cap_slack_pf",
         pins,
     )
-    (OwasPaths.report / "sha256.json").write_text(
-        json.dumps(sources(r3), indent=2, sort_keys=True) + "\n"
+    (replay.report / "sha256.json").write_text(
+        json.dumps(replay.sources(), indent=2, sort_keys=True) + "\n"
     )
     readme = f"""# Archived subsystem replay
 
@@ -317,27 +169,38 @@ minimum assignments were checked against the selected SDC within 0.000002 ns.
 
 ## Replay assumptions
 
-Run `python3 fabric_timing/examples/owas/validation/check_parent.py` from project17 with the local project16 archives,
-R2 folder, R3 in `output/revision3`, repository OpenSTA 3.1 and CMOS5L PDK present.
-Use `--release PATH` for another R3 staging directory. [sha256.json](sha256.json) records inputs.
-Full logs and checks are under `.work/parent`. Only the fabric SDC inclusion changes in the
+Run `python3 examples/owas/validation/check_parent.py --archive ARCHIVE --r2 R2 --release RELEASE`
+from the repository root with OpenSTA 3.1. [sha256.json](sha256.json) records the inputs.
+Full logs and checks are under `runs/`. Only the fabric SDC inclusion changes in the
 archived review_dev parent SDC. The propagated clk_i uses 20 ns period, 0.1 ns uncertainty,
 0.25 ns specified clock transition, fanout limit 16, no global cap override and 0% derating.
 Local I/O assumptions include sg13cmos5l_buf_4/X drivers, 6 fF external loads, 4 ns delays
 and 3.5 ns reset minimum. The serial-config false paths and the 88 static PMP hold exclusions
 remain. Warning 1551 counts invalid endpoints ignored in the parent's broad PMP wildcard.
 """
-    (OwasPaths.report / "README.md").write_text(readme)
+    (replay.report / "README.md").write_text(readme)
     print(readme)
 
 
 def main() -> None:
     """Replay the chosen release and the archived baseline and summarize both."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--release", type=Path, default=OwasPaths.output / "revision3")
-    release = parser.parse_args().release.resolve()
-    replay(release)
-    summarize(release)
+    parser.add_argument(
+        "--archive",
+        required=True,
+        type=Path,
+        help="Directory holding the subsystem and review_dev snapshots",
+    )
+    parser.add_argument(
+        "--r2", required=True, type=Path, help="Extracted revision 2 model directory"
+    )
+    parser.add_argument("--release", type=Path, default=OwasPaths.output / "owas")
+    parser.add_argument("--work", type=Path, default=OwasPaths.output / "parent")
+    parser.add_argument("--sta", help="OpenSTA executable (default: STA, then sta on PATH)")
+    args = parser.parse_args()
+    replay = ParentReplay(args.archive, args.r2, args.release, args.work, args.sta)
+    replay.execute()
+    summarize(replay)
 
 
 if __name__ == "__main__":

@@ -130,10 +130,9 @@ def test_internal_latency_interpolates_without_changing_data_paths(tmp_path: Pat
     tmp_path : Path
         Temporary directory for the linked netlist and generated Liberty views.
     """
-    try:
-        p = Project.load(Workspace.examples / "rows/rows_project.json")
-    except FileNotFoundError as exc:
-        pytest.skip(str(exc))
+    if not Workspace.sta.is_file():
+        pytest.skip("OpenSTA unavailable")
+    p = Project.load(Workspace.examples / "rows/rows_project.json")
     grid = Grid(clock=(0.0, 0.25, 0.8), data=(0.0, 0.25), loads=(0.0, 0.02))
     p = replace(p, clock_tree=True, pulse=True, grid=grid)
     c = next(c for c in p.corners if c.name == "typ")

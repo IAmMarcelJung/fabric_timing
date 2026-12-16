@@ -20,10 +20,13 @@ class _NameMap:
         Separator between a base name and its terminal or node suffix.
     names : dict
         Local numeric references mapped to their expanded base names.
+    bus : str
+        Pair of characters surrounding numeric bus indices.
     """
 
     delimiter: str
     names: dict[str, str]
+    bus: str
 
     def resolve(self, token: str) -> str:
         """Expand a SPEF name using the current file's map and delimiter.
@@ -40,8 +43,17 @@ class _NameMap:
             internal node suffix, when present.
         """
         name, sep, pin = token.partition(self.delimiter)
-        base = self.names[name] if name.startswith("*") else name
-        return (base + (":" + pin if sep else "")).replace("\\", "")
+        try:
+            base = self.names[name] if name.startswith("*") else name
+            if pin.startswith("*"):
+                pin = self.names[pin]
+        except KeyError as exc:
+            raise ValueError(f"Unknown SPEF name-map reference in {token}") from exc
+        expanded = (base + (":" + pin if sep else "")).replace("\\", "")
+        if self.bus == "[]":
+            return expanded
+        left, right = map(re.escape, self.bus)
+        return re.sub(left + r"(\d+)" + right, r"[\1]", expanded)
 
 
 def _unit(header: dict[str, str], kind: str, factors: dict[str, float]) -> float:
@@ -95,20 +107,24 @@ def read_spef(path: Path | None, design: str) -> list[Fragment]:
     """
     if path is None:
         return []
-    preamble, *nets = re.split(r"^\s*\*D_NET\s+", load(path), flags=re.MULTILINE)
+    text = re.sub(r"(?m)(?:^|[ \t]+)//[^\n]*", "", load(path))
+    preamble, *nets = re.split(r"^\s*\*D_NET\s+", text, flags=re.MULTILINE)
     header = dict(re.findall(r"^\s*(\*[A-Z_]+)[ \t]+([^\n]+)", preamble, re.MULTILINE))
     if header.get("*DESIGN", "").strip(' "') != design:
         raise ValueError(f"{path}: wrong SPEF design for {design}")
-    if re.search(r"PIN_CAP\s+(?!NONE)", preamble):
+    if any(value != "NONE" for value in re.findall(r'\bPIN_CAP\s+([^"\s]+)', preamble)):
         raise ValueError(f"{path}: pin capacitance must be supplied by Liberty only")
     if not nets or "*R_NET" in preamble:
         raise ValueError(f"{path}: expected distributed *D_NET records")
     cscale = _unit(header, "C", {"PF": 1.0, "FF": 1e-3, "NF": 1e3})
     rscale = _unit(header, "R", {"OHM": 1.0, "KOHM": 1e3, "MOHM": 1e-3})
     delimiter = header.get("*DELIMITER", ":").strip()
+    bus = "".join(header.get("*BUS_DELIMITER", "[]").split())
+    if not delimiter or len(bus) != 2:
+        raise ValueError(f"{path}: unsupported SPEF delimiters")
     names = dict(re.findall(r"^\s*(\*\d+)\s+(\S+)", preamble, re.MULTILINE))
 
-    aliases = _NameMap(delimiter, names)
+    aliases = _NameMap(delimiter, names, bus)
     seen: set[str] = set()
     result = []
     for block in nets:
@@ -181,7 +197,7 @@ def _fragment(
             break
         if words[0] in {"*CONN", "*CAP", "*RES"}:
             section = words[0]
-        elif section == "*CONN" and words[0] in {"*I", "*P"}:
+        elif section == "*CONN" and len(words) >= 3 and words[0] in {"*I", "*P"}:
             terminal = aliases.resolve(words[1])
             if terminal in connections or words[2] not in {"I", "O", "B"}:
                 raise ValueError(f"{path}: invalid terminal {terminal} in {name}")

@@ -67,12 +67,15 @@ lengthening, giving 0.189651 ns before rounding the components.
   slew. `native_ns` is the nominal half period minus the independent STA slack.
   `pulse_<index>.log` retains all per-pin fields, clock nodes and STA reports.
 - `pytest tests/integration/test_clock_pulse.py` checks paired arithmetic and missing reports.
-  With the repository STA binary and CMOS5L library it also checks a direct
+  With OpenSTA and the bundled CMOS5L library it also checks a direct
   clock at two exact Liberty knots, inversion, clock wire RC and missing SPEF.
 - A run requires a unique source polarity at each sink and unconditional high
-  and low checks. A supplied SPEF must cover the measured clock drivers. If
-  omitted, only the linked design's intrinsic loads contribute. Multiple
-  clocks require separate invocations.
+  and low checks. When mixing parent and tile extractions, the assembler
+  identifies wires confined to deliberately omitted views by their flattened
+  connectivity. The clock check accepts these ideal wires and continues to
+  reject a missing clock driver on a supplied view. The manifest lists the
+  intentional exceptions under `intentional_ideal_drivers`. Each clock has
+  a separate measurement sweep.
 - These are sequential clock checks for a specified slew. They do not model
   nonlinear rejection of narrow pulses, prove a full-swing waveform, or set
   a maximum frequency. A source must also meet transition and waveform

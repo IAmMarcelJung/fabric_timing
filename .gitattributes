@@ -1,0 +1,7 @@
+# The example manifests fingerprint the original bytes, including line endings.
+examples/**/*.lib -text
+examples/**/*.spef -text
+examples/**/*.v -text
+examples/**/*.zip binary
+examples/**/*.gz binary
+examples/owas/inputs/** -text

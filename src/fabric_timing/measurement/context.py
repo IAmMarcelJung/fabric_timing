@@ -46,7 +46,15 @@ class Context:
         """
         return Sta(self.project.sta, self.work)
 
-    def pulses(self, model: Model, netlist: Path, spef: Path | None, top: str) -> None:
+    def pulses(
+        self,
+        model: Model,
+        netlist: Path,
+        spef: Path | None,
+        top: str,
+        *,
+        ideal_drivers: frozenset[str] = frozenset(),
+    ) -> None:
         """Attach requested pulse widths and insertion delays to clock pins.
 
         Parameters
@@ -59,6 +67,8 @@ class Context:
             Parasitics for the same hierarchy, if available.
         top : str
             Module to link in the measurement netlist.
+        ideal_drivers : frozenset of str, optional
+            Terminals wired entirely within intentionally unextracted views.
         """
         if not (self.project.pulse or self.project.clock_tree):
             return
@@ -77,7 +87,10 @@ class Context:
             )
             pin = model.pins[clock]
             pin.pulse, pin.tree = analyzer.characterize(
-                self.project.grid.clock, pulse=self.project.pulse, tree=self.project.clock_tree
+                self.project.grid.clock,
+                pulse=self.project.pulse,
+                tree=self.project.clock_tree,
+                ideal_drivers=ideal_drivers,
             )
             if pin.pulse is not None:
                 shutil.copyfile(work / "witnesses.csv", self.reports / f"pulse_{clock}.csv")
@@ -87,7 +100,15 @@ class Context:
 
 @runtime_checkable
 class Provider(Protocol):
-    """Define the measurement contract shared by built-in and external providers."""
+    """Define the measurement contract shared by built-in and external providers.
+
+    Notes
+    -----
+    An adapter accepting per-type corner overrides declares
+    ``supports_tile_spefs = True``. An adapter supporting ideal-wire runs
+    lists the optional source keys in ``parasitic_inputs``. Omitting either
+    declaration rejects requests for that feature before measurement.
+    """
 
     def measure(self, context: Context) -> Model:
         """Measure the interface at one process corner.

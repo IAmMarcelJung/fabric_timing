@@ -6,7 +6,8 @@ from functools import partial
 from typing import TypeAlias
 
 from examples.owas.b907341 import Cmos5l
-from examples.owas.source.layout_inputs import CellPins, Tile, require
+from examples.owas.source.layout_inputs import Tile, require
+from fabric_timing.programmable.liberty_tables import CellPins
 
 # Initial labels encode physical identity. Later rounds replace each label
 # with the integer key for its pin-labelled neighborhood.

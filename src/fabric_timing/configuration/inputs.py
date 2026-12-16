@@ -1,6 +1,8 @@
 """Validate identifiers and resolve input paths before building Tcl commands."""
 
+import os
 import re
+import shutil
 from pathlib import Path
 
 
@@ -54,6 +56,37 @@ def file(path: str | Path) -> Path:
     if not resolved.is_file() or any(char in str(resolved) for char in "{}\\\n\r"):
         raise ValueError(f"Expected a regular Tcl-safe input file, got {resolved}")
     return resolved
+
+
+def resolve_sta(override: Path | None = None, configured: Path | None = None) -> Path:
+    """Locate OpenSTA using a caller override, STA, the project setting or PATH.
+
+    Parameters
+    ----------
+    override : Path or None, optional
+        Explicit executable path supplied by the CLI or Python API.
+    configured : Path or None, optional
+        Executable path relative to the project file after resolution.
+
+    Returns
+    -------
+    Path
+        Path to the chosen executable.
+
+    Raises
+    ------
+    ValueError
+        If no OpenSTA executable was supplied or discovered.
+    """
+    selected = override or os.environ.get("STA") or configured or shutil.which("sta")
+    if not selected:
+        raise ValueError(
+            "OpenSTA is required. Put sta on PATH, set STA or supply --sta /path/to/sta"
+        )
+    path = Path(selected).expanduser()
+    if not path.is_absolute() and path.parent == Path(".") and not path.is_file():
+        path = Path(shutil.which(str(path)) or path)
+    return path
 
 
 def optional_path(root: Path, value: str | None) -> Path | None:

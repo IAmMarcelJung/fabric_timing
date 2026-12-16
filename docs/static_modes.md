@@ -20,7 +20,7 @@ Run these commands from the directory containing `pyproject.toml`. Each mode nee
 for mode in direct buffered_data buffered_clock
 do
     uv run fabric-timing examples/selectable/selectable_project.json \
-        --mode "$mode" -o "../output/my-modes/$mode"
+        --mode "$mode" -o "out/my-modes/$mode"
 done
 ~~~
 
@@ -28,7 +28,7 @@ Each destination contains the same cell name and pin inventory. Use only one mod
 
 ## What changes in the timing
 
-These are measured CMOS5L typical values from the [generated views](../../output/examples/selectable/). The example uses ideal wires, no added margin, 0.25 ns clock slew, 0.10 ns input slew and 0.020 pF output load. Times are in ns. Input and output values refer to rising data transitions.
+These are measured CMOS5L typical values from the [three selectable modes](../examples/selectable/selectable_project.json). The example uses ideal wires, no added margin, 0.25 ns clock slew, 0.10 ns input slew and 0.020 pF output load. Times are in ns. Input and output values refer to rising data transitions.
 
 | Mode | Setup | Hold | Late clock-to-output | Max rising clock insertion | Minimum output delay in SDC |
 |---|---:|---:|---:|---:|---:|
@@ -63,7 +63,7 @@ This fragment shows only the controls. Keep the netlist, top, clocks and corner 
 If the JSON declares modes, select exactly one with `--mode`. Use repeated `--case PIN=VALUE` options to add levels. Quote indexed names in the shell, for example `--case 'cfg[0]=1'`. A conflicting value, duplicate CLI pin, undeclared control or output pin fails generation. The [rows example](../examples/rows/rows_project.json) has a single static reset and needs no mode name.
 
 ~~~bash
-uv run fabric-timing examples/rows/rows_project.json --case rst_n=1 -c typ -o ../output/rows-enabled
+uv run fabric-timing examples/rows/rows_project.json --case rst_n=1 -c typ -o out/rows-enabled
 ~~~
 
 The same options are available through the public Python API.
@@ -72,7 +72,7 @@ The same options are available through the public Python API.
 from fabric_timing import Characterizer, Project
 
 project = Project.load("examples/selectable/selectable_project.json", mode="buffered_clock")
-Characterizer(project).generate("../output/clock-mode", corners=("typ",))
+Characterizer(project).generate("out/clock-mode", corners=("typ",))
 
 enabled = Project.load("examples/rows/rows_project.json", cases={"rst_n": 1})
 ~~~

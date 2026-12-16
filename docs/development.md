@@ -10,13 +10,16 @@ To trace a result, start with `examples/selectable/selectable_project.json` and 
 |---|---|---|
 | Parse | [CLI](../src/fabric_timing/cli.py), [settings](../src/fabric_timing/configuration/settings.py), [case selection](../src/fabric_timing/configuration/case_analysis.py) | Paths resolve from the project file. The mode and shared constraints combine into a single static pin map. |
 | Prepare | [Characterizer](../src/fabric_timing/characterizer.py), [Context](../src/fabric_timing/measurement/context.py) | Each corner has its own scratch space and retained reports. Only the provider knows how to measure its design. |
+| Resolve interconnect | [Fabric](../src/fabric_timing/configuration/fabric_spec.py), [physical inputs](../src/fabric_timing/measurement/physical_inputs.py) | Resolve explicit or discovered tile views, apply corner overrides and record omitted RC separately from file hashes. |
 | Assemble | [Tile assembly](../src/fabric_timing/tiles/tile_assembly.py), [connectivity](../src/fabric_timing/tiles/tile_connectivity.py), [RC stitching](../src/fabric_timing/tiles/rc_stitching.py) | Flat netlists skip assembly. In tiled inputs an ideal net alias can still have multiple physical RC contacts. |
 | Measure | [Structural provider](../src/fabric_timing/measurement/structural.py), [OpenSTA](../src/fabric_timing/measurement/opensta.py), [boundary probe](../src/fabric_timing/measurement/boundary_probe.py) | Check declared ports, case levels, path polarity and related clock. Each sweep point uses a fresh process. |
 | Trace clocks | [Pulse measurements](../src/fabric_timing/measurement/clock_pulse.py), [clock tree](../src/fabric_timing/measurement/clock_tree.py) | The clock route determines both local edge arrivals. Each input clock has its own sink set. |
 | Validate | [Interface model](../src/fabric_timing/domain/interface.py) | All required polarities and axes must exist. Derive each output's safe load from the first slew crossing. |
 | Publish | [Liberty](../src/fabric_timing/export/liberty.py), [SDC](../src/fabric_timing/export/sdc.py), [readback](../src/fabric_timing/export/readback.py), [reports](../src/fabric_timing/export/artifacts.py) | Compare linked minimum assignments against measurements and reject maximum overrides. Publish only after every requested corner passes. |
 
-The OWAS application plugs in at the provider step. Its [source reconstruction](../examples/owas/source/), [measurements](../examples/owas/measurement/) and [integration checks](../examples/owas/validation/) stay outside the wheel. Use [the physical input guide](owas.md) before attempting a full OWAS run.
+For [programmable paths](programmable.md), the [mapped provider](../src/fabric_timing/programmable/mapped_routes.py) runs [endpoint discovery](../src/fabric_timing/programmable/endpoint_graph.py) and builds a [route circuit](../src/fabric_timing/programmable/route_circuit.py). The [fixture writer](../src/fabric_timing/programmable/fixture_writer.py) preserves the clock network and isolates the sampled data paths. [Route measurement](../src/fabric_timing/programmable/route_measurement.py) combines OpenSTA sweeps with an independent [minimum search](../src/fabric_timing/programmable/minimum_search.py).
+
+The [OWAS example](owas.md) uses the same measurement API. Only the [physical reconstruction](../examples/owas/source/), the original route set, the design settings and the [integration checks](../examples/owas/validation/) depend on that layout.
 
 ## Source rules
 
@@ -39,7 +42,7 @@ uv run pytest -q tests/integration
 uv build --wheel
 ~~~
 
-Unit tests use isolated inputs. Integration tests use the real tools and files available in the workspace. Run `uv run pytest -rs` to see which optional checks were skipped and why. Shared test paths live in [Workspace](../tests/support/workspace.py).
+The checkout includes [all example data](../examples/input_sources.md). Unit tests check the input manifest and load project files from another working directory. Integration tests use OpenSTA 3.1 through `STA` or `PATH`. The configuration protocol test uses Verilator. Run `uv run pytest -rs` to see which optional checks were skipped and why. Shared test paths live in [Workspace](../tests/support/workspace.py).
 
 ## If the checkout moves
 
@@ -52,4 +55,4 @@ uv run python -c "import sys, fabric_timing; print(sys.prefix, fabric_timing.__f
 uv run fabric-timing --help
 ~~~
 
-The prefix should point to this checkout's `.venv` and the module to `src/fabric_timing/__init__.py`. If the checkout moves outside the STA workspace, update the example JSON paths for the actual PDK, executable and extraction inputs.
+The prefix should point to this checkout's `.venv` and the module to `src/fabric_timing/__init__.py`. The example JSON files already resolve their inputs inside the checkout. If your external executable moves, update `STA` or `PATH`.
