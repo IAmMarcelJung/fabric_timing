@@ -14,6 +14,7 @@ from pathlib import Path
 from fabric_timing.configuration.settings import Corner, Project
 from fabric_timing.domain.interface import Matrix, Model, Pin, Polarity
 from fabric_timing.export.artifacts import digest
+from fabric_timing.export.clock_report import ClockReport
 from fabric_timing.export.library_units import library_metadata
 from fabric_timing.export.sdc import minima
 from fabric_timing.measurement.clock_tree import tree_groups
@@ -315,6 +316,12 @@ class Writer:
             sdc = f"# {note}\n{sdc}"
         prefix.with_suffix(".lib").write_text(lib)
         prefix.with_suffix(".sdc").write_text(sdc)
+        if self.project.clock_tree and all(
+            self.model.pins[name].tree for name in self.project.fabric.clocks
+        ):
+            (folder / "report_clock_arrivals.tcl").write_text(
+                ClockReport.render(self.project, self.model, self.corner)
+            )
         return dict(
             pins=len(self.model.pins),
             arcs=sum(len(p.arcs) for p in self.model.pins.values()),

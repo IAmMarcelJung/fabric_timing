@@ -81,8 +81,18 @@ def _header(project: Project, single: str = "") -> str:
     return "\n".join(lines) + "\n"
 
 
-class _TclScope:
+class TclScope:
     """Bind the script body to the selected macro, corner map and release directory."""
+
+    instance: ClassVar[
+        str
+    ] = r"""    if {![dict exists $groups $single]} {error "No active corner matches $single"}
+    set path [regsub -all {[][\\*?]} $inst {\\&}]
+    set cell [get_cells -quiet $path]
+    if {[llength $cell] != 1 || [get_property $cell ref_name] ne "@CELL@"} {
+        error "Expected one @CELL@ at $inst"
+    }
+"""
 
     end: ClassVar[str] = (
         "}} $FABRIC_INSTANCE "
@@ -134,7 +144,7 @@ def loader(project: Project) -> str:
     }
 """
     )
-    return _TclScope.wrap(project, body)
+    return TclScope.wrap(project, body)
 
 
 def minima(project: Project, model: Model, corner: Corner) -> str:
@@ -165,13 +175,9 @@ def minima(project: Project, model: Model, corner: Corner) -> str:
     rows = "\n".join(
         "        " + "    ".join(entries[i : i + 5]) for i in range(0, len(entries), 5)
     )
-    body = r"""    if {![dict exists $groups $single]} {error "No active corner matches $single"}
-    set path [regsub -all {[][\\*?]} $inst {\\&}]
-    set cell [get_cells -quiet $path]
-    if {[llength $cell] != 1 || [get_property $cell ref_name] ne "@CELL@"} {
-        error "Expected one @CELL@ at $inst"
-    }
-    foreach {src pin rise_ns fall_ns} {
+    body = (
+        TclScope.instance.replace("@CELL@", model.name)
+        + r"""    foreach {src pin rise_ns fall_ns} {
 @DATA@
     } {
         set clk [get_pins -quiet $path/$src]
@@ -182,5 +188,6 @@ def minima(project: Project, model: Model, corner: Corner) -> str:
             set_assigned_delay -corner $corner -cell -min -fall -from $clk -to $dst $fall_ns
         }
     }
-""".replace("@DATA@", rows).replace("@CELL@", model.name)
-    return _TclScope.wrap(project, body, corner.name)
+""".replace("@DATA@", rows)
+    )
+    return TclScope.wrap(project, body, corner.name)

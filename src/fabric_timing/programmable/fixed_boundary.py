@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import TypeAlias
 
 from fabric_timing.configuration.settings import Corner
+from fabric_timing.measurement.clock_checks import ClockChecks
 from fabric_timing.measurement.opensta import Sta, unannotated
 from fabric_timing.programmable.minimum_search import RegisterClocks
 from fabric_timing.programmable.route_circuit import RouteCircuit
@@ -176,7 +177,9 @@ class Boundary:
         """
         )
 
-    def measure(self, clock: float, data_slew: float, load: float) -> Sample:
+    def measure(
+        self, clock: float, data_slew: float, load: float, *, check_clocks: bool = True
+    ) -> Sample:
         """Run one boundary point and check the measured path inventory.
 
         Parameters
@@ -185,6 +188,9 @@ class Boundary:
             Input clock and input data transitions in ns.
         load : float
             External output capacitance in pF.
+        check_clocks : bool, optional
+            Trace the source transition at every clock sink. One grid point
+            per corner suffices because the netlist and constraints are fixed.
 
         Returns
         -------
@@ -205,7 +211,14 @@ class Boundary:
             )
         if self.build.forwarded or any(self.build.data[p] == "output" for p in self.build.direct):
             commands.append(f"set_load {load} [all_outputs]")
-        report = self.sta.run("\n".join([*commands, self.queries]))
+        commands.append(self.queries)
+        if check_clocks:
+            register_roots = {
+                f"{name}/{self.build.register.clock}": root
+                for name, root in self.build.register_clocks.items()
+            }
+            commands.append(ClockChecks.commands(self.build.forwarded, register_roots))
+        report = self.sta.run("\n".join(commands))
         # A load-only clock buffer or a cut register can have an open
         # output. Every output actually wired into the fixture still needs RC.
         for driver in sorted(unannotated(report)):

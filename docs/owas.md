@@ -33,6 +33,23 @@ PY
 
 For a smaller check, run `uv run pytest -q tests/integration/test_owas_provider.py`. The tests cover the physical fixtures, omitted parasitics and per-corner overrides.
 
+## Generate a separate clock-ladder view
+
+The default example preserves the R3 files. To add internal insertion
+tables for the existing single `UserCLK` and check the new views, run
+
+~~~bash
+uv run fabric-timing examples/owas/owas_project.json --adapter examples/owas --clock-tree -j 6 -o out/owas-tree
+uv run python examples/owas/validation/verify_release.py --release out/owas-tree --work out/tree-check
+~~~
+
+Compare the generated SDC files to R3. The Liberty files gain measured
+rise and fall insertion tables, so the R3 Liberty hashes no longer apply.
+See [post-CTS checks](pulse.md#check-the-parent-after-cts) for using the
+extra Tcl report. This example represents the b907341 west-to-east
+layout. For a reversed ladder or a new row interface use the matching
+physical inputs and [the generic flow](programmable.md#use-the-api-for-a-different-fabric).
+
 ## Physical inputs
 
 Paths in [owas_project.json](../examples/owas/owas_project.json) are relative to that

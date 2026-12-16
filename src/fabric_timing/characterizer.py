@@ -101,6 +101,10 @@ class Characterizer:
         if result.name != self.project.fabric.top or result.grid != self.project.grid:
             raise ValueError("Wrong top or sweep returned by measurement provider")
         result.validate(self.project.fabric.clocks, self.project.max_transition_ns)
+        if self.project.clock_tree:
+            for name in self.project.fabric.clocks:
+                if not result.pins[name].tree:
+                    raise ValueError(f"Missing requested clock insertion tables for {name}")
         if not self.project.use_spef:
             result.details["spef_disabled"] = True
         save_measurement(result, reports, self.project.max_transition_ns)

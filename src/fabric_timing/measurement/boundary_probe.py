@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import ClassVar, TypeAlias
 
 from fabric_timing.configuration.settings import Fabric
+from fabric_timing.measurement.clock_checks import ClockChecks
 from fabric_timing.measurement.context import Context
 
 GridPoint: TypeAlias = tuple[int, int, float, float, float]
@@ -72,9 +73,6 @@ if {[llength $inputs] && [llength $outputs]} {
 set n 0
 foreach clock $sources {
     set root [get_clocks c$n]
-    if {[llength [all_registers -fall_clock $root -edge_triggered]]} {
-        error "Falling-edge registers on $clock require falling-edge timing arcs"
-    }
     foreach name $inputs {
         foreach edge {rise fall} {
             foreach mode {min max} {
@@ -124,13 +122,18 @@ foreach name $forwarded {
         dict
             Delay and transition pairs indexed by path and analysis mode.
         """
-        _, _, clock, data, load = point
-        sample = self.context.sta.run(
+        i, j, clock, data, load = point
+        project = self.context.project
+        commands = (
             self.commands
             + f"set clock_slew {clock}\nset data_slew {data}\nset load {load}\n"
             + self.sweep
         )
-        project = self.context.project
+        # Topology is shared by the grid. Force clock propagation before
+        # tracing the start edge even for a design without active data paths.
+        if i == j == 0:
+            commands += "report_clock_latency\n" + ClockChecks.commands(project.fabric.forwarded)
+        sample = self.context.sta.run(commands)
         return self._parse(sample, project.fabric, project.period_ns)
 
     @staticmethod

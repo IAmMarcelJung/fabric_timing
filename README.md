@@ -139,7 +139,7 @@ Use one of the JSON examples as a starting point. Supply physical quantities in 
 | [`sampling`](docs/programmable.md) | Optional first-register route sampling. Specify the register type, pin roles, control ties and target path count. |
 | `period_ns`, `max_transition_ns` | Reference period for timing queries and the electrical target for every pin |
 | `pulse` | Defaults to true. Characterizes high and low checks per input clock. Requires local pulse constraints. |
-| `clock_tree` | Defaults to false. Enables per-input minimum and maximum insertion tables for non-inverting clock trees. |
+| `clock_tree` | Defaults to false. Use `--clock-tree` with JSON or a direct netlist to emit per-input insertion tables and a post-CTS report. |
 
 For a different physical methodology, implement `Provider.measure(context) -> Model`. The provider owns input preparation and sampling. The core validates the model, computes output load limits, writes both views and checks the linked SDC. Pass the object to `Characterizer(project, provider)`. For CLI use, explicitly select a trusted Python package directory with `--adapter`. Its `__init__.py` must export a no-argument `Provider`. `fabric.source` holds application-specific named file or directory paths. Loading JSON alone never imports an adapter.
 
@@ -168,6 +168,8 @@ set_propagated_clock [all_clocks]
 ~~~
 
 Use the corners actually present in your run. For custom names, set `FABRIC_CORNER_MAP` to a Tcl dictionary such as `{wc slow bc fast}`. With one unnamed default scene, source its specific SDC directly. Apply the per-instance assignments again after relinking. Keep the SDC in the same time units as the emitted Liberty. Each release's `manifest.json` records the view metadata and hashes. The raw per-pin tables are in `reports/<corner>/model.json.gz`.
+
+For a [clock ladder](docs/pulse.md#clock-ladders-and-polarity), supply the actual physical clock ports. The flow traces their wired paths in either direction. Enable `--clock-tree` to describe internal insertion to parent CTS. The data arcs already include this delay. With one propagated analysis corner, source `<corner>/report_clock_arrivals.tcl` to check [arrival spread at the internal sinks](docs/pulse.md#check-the-parent-after-cts).
 
 ## Tests
 

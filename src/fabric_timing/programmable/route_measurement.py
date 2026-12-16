@@ -100,7 +100,7 @@ class RouteMeasurement:
         print(f"{corner.name}  sampling {len(points)} fixed and clock points", flush=True)
         with ThreadPoolExecutor(context.jobs) as pool:
             jobs = {
-                (i, j): pool.submit(boundary.measure, clk, data, load)
+                (i, j): pool.submit(boundary.measure, clk, data, load, check_clocks=i == j == 0)
                 for i, j, clk, data, load in points
             }
             samples = {k: f.result() for k, f in jobs.items()}

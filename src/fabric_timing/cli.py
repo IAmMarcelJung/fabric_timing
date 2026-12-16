@@ -8,6 +8,7 @@ import argparse
 import importlib
 import sys
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 
 from fabric_timing.characterizer import Characterizer
@@ -153,7 +154,6 @@ def _project(args: argparse.Namespace) -> Project:
             args.require_tile_spef,
             args.no_tile_spef,
             args.static,
-            args.clock_tree,
             args.no_pulse,
             args.sample_register,
             args.paths_per_pin is not None,
@@ -163,13 +163,14 @@ def _project(args: argparse.Namespace) -> Project:
         raise ValueError("Direct design options require --netlist. Set them in JSON for a project")
     if args.mode and len(args.mode) > 1:
         raise ValueError("Choose one --mode per release")
-    return Project.load(
+    project = Project.load(
         args.project,
         sta=args.sta,
         mode=args.mode[0] if args.mode else None,
         cases=CaseAnalysis.parse(args.case),
         use_spef=False if args.no_spef else None,
     )
+    return replace(project, clock_tree=True) if args.clock_tree else project
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -195,6 +196,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     source.add_argument("--netlist", type=Path, help="Mapped Verilog for a single corner")
     parser.add_argument(
         "--no-spef", action="store_true", help="Ignore SPEFs and measure with ideal wires"
+    )
+    parser.add_argument(
+        "--clock-tree", action="store_true", help="Emit per-input clock insertion tables"
     )
     direct = parser.add_argument_group("single-corner options for --netlist")
     direct.add_argument("--top", help="Top module and generated macro name")
@@ -225,7 +229,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Tie a control on isolated register copies",
     )
     direct.add_argument("--static", action="append", help="Untimed pin, repeat for more")
-    direct.add_argument("--clock-tree", action="store_true", help="Emit clock insertion tables")
     direct.add_argument("--no-pulse", action="store_true", help="Skip minimum pulse measurements")
     parser.add_argument("-o", "--output", type=Path, required=True, help="New or empty destination")
     parser.add_argument(
