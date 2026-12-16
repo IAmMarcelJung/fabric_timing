@@ -1,0 +1,73 @@
+{
+  "clock_tree": true,
+  "sta": "../../../../../sta",
+  "fabric": {
+    "top": "selectable_paths",
+    "netlist": "mux_paths.v",
+    "clocks": [
+      "clk"
+    ],
+    "static": [
+      "cfg[0]",
+      "cfg[1]",
+      "reset_n"
+    ],
+    "case_analysis": {
+      "reset_n": 1
+    }
+  },
+  "grid": {
+    "clock": [
+      0,
+      0.25
+    ],
+    "data": [
+      0,
+      0.1
+    ],
+    "loads": [
+      0,
+      0.02
+    ]
+  },
+  "corners": {
+    "slow": {
+      "libraries": [
+        "../../../../../IHP-Open-PDK/ihp-sg13cmos5l/libs.ref/sg13cmos5l_stdcell/lib/sg13cmos5l_stdcell_slow_1p08V_125C.lib"
+      ],
+      "aliases": [
+        "ss"
+      ]
+    },
+    "typ": {
+      "libraries": [
+        "../../../../../IHP-Open-PDK/ihp-sg13cmos5l/libs.ref/sg13cmos5l_stdcell/lib/sg13cmos5l_stdcell_typ_1p20V_25C.lib"
+      ],
+      "aliases": [
+        "tt"
+      ]
+    },
+    "fast": {
+      "libraries": [
+        "../../../../../IHP-Open-PDK/ihp-sg13cmos5l/libs.ref/sg13cmos5l_stdcell/lib/sg13cmos5l_stdcell_fast_1p32V_m40C.lib"
+      ],
+      "aliases": [
+        "ff"
+      ]
+    }
+  },
+  "modes": {
+    "direct": {
+      "cfg[0]": 0,
+      "cfg[1]": 0
+    },
+    "buffered_data": {
+      "cfg[0]": 1,
+      "cfg[1]": 0
+    },
+    "buffered_clock": {
+      "cfg[0]": 0,
+      "cfg[1]": 1
+    }
+  }
+}

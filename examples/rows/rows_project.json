@@ -1,0 +1,64 @@
+{
+  "clock_tree": true,
+  "sta": "../../../../../sta",
+  "fabric": {
+    "top": "row_array",
+    "netlist": "rows.v",
+    "clocks": [
+      "clk_north",
+      "clk_south"
+    ],
+    "forwarded": {
+      "clk_export": "clk_north"
+    },
+    "static": [
+      "rst_n"
+    ]
+  },
+  "grid": {
+    "clock": [
+      0,
+      0.25,
+      0.8,
+      1.2
+    ],
+    "data": [
+      0,
+      0.1,
+      0.25,
+      0.8
+    ],
+    "loads": [
+      0,
+      0.005,
+      0.02,
+      0.1
+    ]
+  },
+  "corners": {
+    "slow": {
+      "libraries": [
+        "../../../../../IHP-Open-PDK/ihp-sg13cmos5l/libs.ref/sg13cmos5l_stdcell/lib/sg13cmos5l_stdcell_slow_1p08V_125C.lib"
+      ],
+      "aliases": [
+        "ss"
+      ]
+    },
+    "typ": {
+      "libraries": [
+        "../../../../../IHP-Open-PDK/ihp-sg13cmos5l/libs.ref/sg13cmos5l_stdcell/lib/sg13cmos5l_stdcell_typ_1p20V_25C.lib"
+      ],
+      "aliases": [
+        "tt"
+      ]
+    },
+    "fast": {
+      "libraries": [
+        "../../../../../IHP-Open-PDK/ihp-sg13cmos5l/libs.ref/sg13cmos5l_stdcell/lib/sg13cmos5l_stdcell_fast_1p32V_m40C.lib"
+      ],
+      "aliases": [
+        "ff"
+      ]
+    }
+  }
+}

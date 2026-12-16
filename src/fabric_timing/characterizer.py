@@ -1,0 +1,145 @@
+"""Coordinate measurement, file generation and OpenSTA readback.
+
+The Python API and CLI share this runner. A release only becomes visible
+after all requested corners agree on the interface and pass readback.
+"""
+
+from __future__ import annotations
+
+import tempfile
+from pathlib import Path
+
+from fabric_timing.configuration.settings import Corner, Project
+from fabric_timing.domain.interface import Model
+from fabric_timing.export.artifacts import save_manifest, save_measurement
+from fabric_timing.export.liberty import Writer
+from fabric_timing.export.readback import check
+from fabric_timing.export.sdc import loader
+from fabric_timing.measurement.context import Context, Provider
+from fabric_timing.measurement.structural import Structural
+
+
+class Characterizer:
+    """Generate a timing interface from a structural or external measurement flow.
+
+    Parameters
+    ----------
+    project : Project
+        Validated fabric, corners and measurement settings.
+    provider : Provider or None, optional
+        Measurement implementation. Structural netlists use the built-in
+        provider by default. External sources require an explicit provider.
+    jobs : int, optional
+        Maximum concurrent workers within each corner.
+    """
+
+    def __init__(
+        self, project: Project, provider: Provider | None = None, *, jobs: int = 4
+    ) -> None:
+        """Select the measurement provider and validate the worker count.
+
+        Parameters
+        ----------
+        project : Project
+            Shared measurement settings.
+        provider : Provider or None, optional
+            Custom adapter, if required by the configured source.
+        jobs : int, optional
+            Positive limit on concurrent workers.
+        """
+        if jobs < 1:
+            raise ValueError("jobs must be positive")
+        if provider is None:
+            if project.fabric.source is not None:
+                raise ValueError("An external source requires an explicit provider")
+            provider = Structural()
+        self.project = project
+        self.provider = provider
+        self.jobs = jobs
+
+    def measure(self, corner: Corner, work: Path, reports: Path) -> Model:
+        """Measure one corner and save the validated tables and load limits.
+
+        Parameters
+        ----------
+        corner : Corner
+            Libraries, parasitics and margin for the measurement.
+        work : Path
+            Scratch directory for the provider and OpenSTA.
+        reports : Path
+            Destination for retained evidence and the serialized model.
+
+        Returns
+        -------
+        Model
+            Interface on the project's grid with validated arcs and limits.
+        """
+        work = Path(work).resolve()
+        reports = Path(reports).resolve()
+        work.mkdir(parents=True, exist_ok=True)
+        reports.mkdir(parents=True, exist_ok=True)
+        context = Context(self.project, corner, work, reports, self.jobs)
+        result = self.provider.measure(context)
+        if result.name != self.project.fabric.top or result.grid != self.project.grid:
+            raise ValueError("Wrong top or sweep returned by measurement provider")
+        result.validate(self.project.fabric.clocks, self.project.max_transition_ns)
+        save_measurement(result, reports, self.project.max_transition_ns)
+        return result
+
+    def generate(self, output: Path | str, *, corners: tuple[str, ...] | None = None) -> Path:
+        """Publish verified Liberty, SDC and measurement reports together.
+
+        Parameters
+        ----------
+        output : Path or str
+            New or empty destination directory.
+        corners : tuple of str or None, optional
+            Selected view names. Defaults to all configured views.
+
+        Returns
+        -------
+        Path
+            Absolute path to the completed release.
+
+        Raises
+        ------
+        FileExistsError
+            If the destination already contains results.
+        ValueError
+            If a corner is unknown or the measured views are inconsistent.
+        """
+        destination = Path(output).resolve()
+        names = [corner.name for corner in self.project.corners]
+        if corners is not None and (not corners or set(corners) - set(names)):
+            raise ValueError(f"Choose from {names}")
+        selected = [
+            corner for corner in self.project.corners if corners is None or corner.name in corners
+        ]
+        if destination.exists() and (not destination.is_dir() or any(destination.iterdir())):
+            raise FileExistsError(f"Choose a new or empty output directory: {destination}")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        # Keep staging on the target filesystem so the final rename is atomic.
+        with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".build-") as tmp:
+            work = Path(tmp)
+            root = work / "release"
+            records = {}
+            reference = None
+            for corner in selected:
+                reports = root / "reports" / corner.name
+                print(f"{corner.name}  characterizing {self.project.fabric.top}", flush=True)
+                model = self.measure(corner, work / corner.name, reports)
+                # Compare connectivity only. Electrical values vary with PVT.
+                connectivity = {
+                    name: (pin.direction, pin.role, tuple(sorted(pin.arcs)))
+                    for name, pin in model.pins.items()
+                }
+                if reference is not None and reference != connectivity:
+                    raise ValueError("Pin roles or clock connectivity differ between views")
+                reference = connectivity
+                records[corner.name] = Writer(self.project, corner, model).write(root)
+
+            (root / "apply_corners.tcl").write_text(loader(self.project))
+            check(self.project, selected, root, work)
+            save_manifest(self.project, root, records)
+            root.rename(destination)
+        return destination

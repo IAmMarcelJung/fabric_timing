@@ -1,0 +1,91 @@
+{
+  "instance_variable": "OWAS_INSTANCE",
+  "mapping_variable": "OWAS_CORNER_MAP",
+  "sta": "../../../../../sta",
+  "fabric": {
+    "top": "eFPGA",
+    "clocks": [
+      "UserCLK"
+    ],
+    "power": [
+      "VPWR",
+      "VGND"
+    ],
+    "source": {
+      "top_netlist": "../../../../project16/work/subsystem/OWAS_Fabric/Fabric/macro/final_views/nl/eFPGA.nl.v",
+      "top_lef": "../../../../project16/work/subsystem/OWAS_Fabric/Fabric/macro/final_views/lef/eFPGA.lef",
+      "top_spef": "../../../../project16/work/top/eFPGA.spef",
+      "tile_spefs": "../../../../project16/efpga_b907341_tile_spef",
+      "tiles": "../../../../project16/work/tiles",
+      "selection": "../../../../project16/work/selection.json",
+      "routes": "../../../../project16/OWAS_eFPGA_b907341_cmos5l_r2/reports/route_paths.json.gz"
+    }
+  },
+  "grid": {
+    "clock": [
+      0,
+      0.02,
+      0.1,
+      0.25,
+      0.5,
+      0.8,
+      1.0,
+      1.2
+    ],
+    "data": [
+      0,
+      0.02,
+      0.1,
+      0.25,
+      0.5,
+      0.8
+    ],
+    "loads": [
+      0,
+      0.005,
+      0.02,
+      0.05,
+      0.1,
+      0.2
+    ]
+  },
+  "max_transition_ns": 0.8,
+  "corners": {
+    "slow": {
+      "libraries": [
+        "../../../../../IHP-Open-PDK/ihp-sg13cmos5l/libs.ref/sg13cmos5l_stdcell/lib/sg13cmos5l_stdcell_slow_1p08V_125C.lib",
+        "../../../../project16/work/subsystem/OWAS_Fabric/Tile/include/cmos5l/konrads_cells/lib/kip_smallcells_ss_1p08V_125C-be98ciu9njdkxnjxp13rwwsrwc.lib"
+      ],
+      "aliases": [
+        "ss",
+        "slow_1p08V_125C",
+        "nom_slow_1p08V_125C"
+      ],
+      "margin_ns": 0.055
+    },
+    "typ": {
+      "libraries": [
+        "../../../../../IHP-Open-PDK/ihp-sg13cmos5l/libs.ref/sg13cmos5l_stdcell/lib/sg13cmos5l_stdcell_typ_1p20V_25C.lib",
+        "../../../../project16/work/subsystem/OWAS_Fabric/Tile/include/cmos5l/konrads_cells/lib/kip_smallcells_tt_1p20V_25C-doiacuxuzprmzndo7odyhfnjje.lib"
+      ],
+      "aliases": [
+        "tt",
+        "typ_1p20V_25C",
+        "nom_typ_1p20V_25C"
+      ],
+      "margin_ns": 0.025
+    },
+    "fast": {
+      "libraries": [
+        "../../../../../IHP-Open-PDK/ihp-sg13cmos5l/libs.ref/sg13cmos5l_stdcell/lib/sg13cmos5l_stdcell_fast_1p32V_m40C.lib",
+        "../../../../project16/work/subsystem/OWAS_Fabric/Tile/include/cmos5l/konrads_cells/lib/kip_smallcells_ff_1p32V_m40C-qfdaiz9qxigwpf5ifmgypthmmw.lib"
+      ],
+      "aliases": [
+        "ff",
+        "fast_1p32V_m40C",
+        "nom_fast_1p32V_m40C"
+      ],
+      "margin_ns": 0.02
+    }
+  }
+}

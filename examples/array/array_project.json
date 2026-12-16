@@ -1,0 +1,46 @@
+{
+  "sta": "../../../../../sta",
+  "period_ns": 10.0,
+  "max_transition_ns": 0.8,
+  "fabric": {
+    "top": "fabric",
+    "netlist": "fabric.v",
+    "spef": "fabric.spef",
+    "clocks": [
+      "clk"
+    ],
+    "tiles": {
+      "row": {
+        "netlist": "row.v",
+        "spef": "row.spef"
+      }
+    }
+  },
+  "corners": {
+    "typ": {
+      "libraries": [
+        "../../../../../IHP-Open-PDK/ihp-sg13cmos5l/libs.ref/sg13cmos5l_stdcell/lib/sg13cmos5l_stdcell_typ_1p20V_25C.lib"
+      ]
+    }
+  },
+  "grid": {
+    "clock": [
+      0.0,
+      0.1,
+      0.25,
+      0.8
+    ],
+    "data": [
+      0.0,
+      0.1,
+      0.25,
+      0.8
+    ],
+    "loads": [
+      0.0,
+      0.005,
+      0.02,
+      0.05
+    ]
+  }
+}
