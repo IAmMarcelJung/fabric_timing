@@ -35,6 +35,29 @@ def _fields(text: str, needle: str) -> list[str]:
     return text[text.rfind("\n", 0, offset) + 1 : offset].split()
 
 
+def _slack_field(text: str) -> str | None:
+    """Find the field before the first whitespace-separated slack label.
+
+    Parameters
+    ----------
+    text : str
+        One expanded OpenSTA path.
+
+    Returns
+    -------
+    str or None
+        The whitespace-separated field ending before the label, if any.
+    """
+    offset = text.find("slack (")
+    while offset >= 0:
+        if offset > 0 and text[offset - 1].isspace():
+            stripped = text[:offset].rstrip()
+            if stripped:
+                return stripped.rsplit(None, 1)[-1]
+        offset = text.find("slack (", offset + 1)
+    return None
+
+
 class RouteSweep:
     """Measure isolated copies using the corresponding physical register clocks.
 
@@ -205,10 +228,10 @@ class RouteSweep:
                     or abs(arrival - launch - clock[late]) > self.time_tolerance_ns
                 ):
                     raise ValueError(f"Incorrect latency for path {index}")
-                slack_match = re.search(r"(\S+)\s+slack \(", block)
-                if slack_match is None:
+                slack_text = _slack_field(block)
+                if slack_text is None:
                     raise ValueError(f"Missing slack for path {index}")
-                slack = float(slack_match[1])
+                slack = float(slack_text)
                 # Input hold uses negative slack. An early output directly
                 # reports arrival as slack against its zero-delay reference.
                 value = (self.period - slack) if mm == "max" else (-slack if capture else slack)
