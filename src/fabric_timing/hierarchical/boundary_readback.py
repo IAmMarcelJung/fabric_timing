@@ -7,7 +7,7 @@ the comparison. Each output's SDC is checked against its scalar early bound.
 
 import json
 import math
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -55,8 +55,8 @@ def _shell(model: Model, path: Path) -> str:
     return top
 
 
-def _values(pin: Pin) -> Iterator[tuple[str, float]]:
-    """Identify each measurable timing value by its arc and coordinates.
+def _rows(pin: Pin) -> Iterator[tuple[str, Sequence[float]]]:
+    """Index existing table rows without copying or naming each sample.
 
     Parameters
     ----------
@@ -66,24 +66,21 @@ def _values(pin: Pin) -> Iterator[tuple[str, float]]:
     Yields
     ------
     tuple
-        Unique label within this pin and a time in ns.
+        Unique label within this pin and a row of times in ns.
     """
     if pin.pulse is not None:
         for edge, row in zip(("high", "low"), pin.pulse, strict=True):
-            for i, value in enumerate(row):
-                yield f"pulse/{edge}/{i}", value
+            yield f"pulse/{edge}", row
     for mode, edges in (pin.tree or {}).items():
         for edge, row in edges.items():
-            for i, value in enumerate(row):
-                yield f"tree/{mode}/{edge}/{i}", value
+            yield f"tree/{mode}/{edge}", row
     for source, arc in pin.arcs.items():
         for edge, tables in arc.tables.items():
             for metric, rows in tables.items():
                 for i, row in enumerate(rows):
-                    for j, value in enumerate(row):
-                        yield f"{metric}/{source}/{edge}/{i}/{j}", value
+                    yield f"{metric}/{source}/{edge}/{i}", row
         for edge, delay in arc.minimum.items():
-            yield f"minimum/{source}/{edge}", delay
+            yield f"minimum/{source}/{edge}", (delay,)
 
 
 @dataclass
@@ -93,21 +90,27 @@ class _Comparison:
     count: int = 0
     maximum_ns: float = 0.0
 
-    def check(self, name: str, expected: float, actual: float) -> None:
-        """Reject a changed measurement outside OpenSTA reporting precision.
+    def check(self, name: str, expected: Sequence[float], actual: Sequence[float]) -> None:
+        """Check each column and identify the first mismatch by its index.
 
         Parameters
         ----------
         name : str
-            Pin, arc, edge and grid position.
-        expected, actual : float
-            Expanded and reloaded values in ns.
+            Pin, arc, edge and row.
+        expected, actual : sequence of float
+            Expanded and reloaded rows in ns.
         """
-        delta = abs(expected - actual)
-        if not math.isfinite(delta) or delta > 1e-5:
-            raise ValueError(f"Parent readback mismatch at {name}: {expected} vs {actual} ns")
-        self.count += 1
-        self.maximum_ns = max(self.maximum_ns, delta)
+        if len(expected) != len(actual):
+            raise ValueError(f"Parent readback changed timing coverage at {name}")
+        for column, (before, after) in enumerate(zip(expected, actual, strict=True)):
+            delta = abs(before - after)
+            if not math.isfinite(delta) or delta > 1e-5:
+                raise ValueError(
+                    f"Parent readback mismatch at {name}/{column}: {before} vs {after} ns"
+                )
+            if delta > self.maximum_ns:
+                self.maximum_ns = delta
+        self.count += len(expected)
 
 
 def compare(expected: Model, actual: Model, report: Path) -> None:
@@ -123,7 +126,8 @@ def compare(expected: Model, actual: Model, report: Path) -> None:
     if expected.pins.keys() != actual.pins.keys():
         raise ValueError("Parent readback changed pin inventory")
     metrics: dict[str, _Comparison] = {}
-    loads: list[float] = []
+    load_count = 0
+    maximum_load_delta = 0.0
     for name, pin in expected.pins.items():
         observed = actual.pins[name]
         if (pin.direction, pin.role) != (observed.direction, observed.role):
@@ -136,13 +140,14 @@ def compare(expected: Model, actual: Model, report: Path) -> None:
                 or not math.isclose(before, after, rel_tol=1e-6, abs_tol=1e-7)
             ):
                 raise ValueError(f"Parent input load mismatch at {name}: {before} vs {after} pF")
-            loads.append(abs(before - after))
+            load_count += 1
+            maximum_load_delta = max(maximum_load_delta, abs(before - after))
         if {src: arc.sense for src, arc in pin.arcs.items()} != {
             src: arc.sense for src, arc in observed.arcs.items()
         }:
             raise ValueError(f"Parent readback changed arc sources or sense at {name}")
-        reference = dict(_values(pin))
-        values = dict(_values(observed))
+        reference = dict(_rows(pin))
+        values = dict(_rows(observed))
         if reference.keys() != values.keys():
             raise ValueError(f"Parent readback changed timing coverage at {name}")
         for key, value in reference.items():
@@ -151,7 +156,7 @@ def compare(expected: Model, actual: Model, report: Path) -> None:
                 metrics[metric] = _Comparison()
             metrics[metric].check(f"{name}/{key}", value, values[key])
     summary = {key: vars(result) for key, result in sorted(metrics.items())}
-    summary["capacitance"] = {"count": len(loads), "maximum_pf": max(loads, default=0.0)}
+    summary["capacitance"] = {"count": load_count, "maximum_pf": maximum_load_delta}
     report.write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")
 
 
@@ -185,6 +190,7 @@ def verify_parent(
         static=source.static,
         forwarded=source.forwarded,
         resets=source.resets,
+        mixed_resets=source.mixed_resets,
         feedthroughs=source.feedthroughs,
     )
     prefix = release / corner.name / f"{model.name}_interface"

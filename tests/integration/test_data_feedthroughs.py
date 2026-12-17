@@ -173,6 +173,14 @@ endmodule
                     assert reread["tables"][edge]["slew"][row] == pytest.approx(values, abs=1e-5)
         assert (outer / "reports/typ/hierarchy.json").is_file()
 
+    def test_loaded_capture_branch(self, tmp_path: Path) -> None:
+        """Reject a feedthrough output that also drives an input capture path."""
+        project = _project(tmp_path)
+        netlist = tmp_path / "mixed.v"
+        netlist.write_text(netlist.read_text().replace(".D(d)", ".D(p)"))
+        with pytest.raises(RuntimeError, match="Output p shares driver buffer/X with capture"):
+            Characterizer(project).generate(tmp_path / "invalid")
+
     def test_case_analysis(self, tmp_path: Path) -> None:
         """Fix the selector to the registered branch and exclude inactive data arcs."""
         project = _project(tmp_path)

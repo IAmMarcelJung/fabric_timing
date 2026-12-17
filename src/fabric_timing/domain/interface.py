@@ -91,7 +91,7 @@ class Pin:
     direction : str
         Input or output.
     role : str
-        One of data, feedthrough, reset, static, clock or forwarded.
+        One of data, feedthrough, reset, mixed_reset, static, clock or forwarded.
     capacitance : float or None
         Input capacitance in pF.
     arcs : dict of str to Arc
@@ -162,6 +162,7 @@ class Model:
         second: Matrix,
         early: float | None = None,
         sense: str | None = None,
+        asynchronous: bool = False,
     ) -> None:
         """Record one polarity of an input check or output delay.
 
@@ -180,6 +181,9 @@ class Model:
             Minimum output delay in ns, required for outputs only.
         sense : str or None, optional
             Timing sense for combinational data paths only.
+        asynchronous : bool, optional
+            Record recovery and removal on a mixed reset. Pure reset pins
+            always record this pair.
 
         Raises
         ------
@@ -190,14 +194,17 @@ class Model:
         arc = target.arcs.setdefault(clock, Arc(clock, sense=sense))
         if arc.sense != sense:
             raise ValueError(f"Inconsistent timing sense from {clock} to {pin}")
-        if edge in arc.tables:
+        if asynchronous and target.role not in ("reset", "mixed_reset"):
+            raise ValueError(f"Unexpected asynchronous checks at {pin}")
+        pair = ("recovery", "removal") if asynchronous else target.metrics
+        tables = arc.tables.setdefault(edge, {})
+        if pair[0] in tables or pair[1] in tables:
             raise ValueError(f"Duplicate arc {clock} to {pin}, {edge}")
         if target.direction == "output":
             if early is None:
                 raise ValueError(f"Missing minimum delay on {pin}, {edge}")
             arc.minimum[edge] = float(early)
-        first_name, second_name = target.metrics
-        arc.tables[edge] = {first_name: first, second_name: second}
+        tables[pair[0]], tables[pair[1]] = first, second
 
     def validate(self, clocks: Collection[str], limit_ns: float) -> None:
         """Check model consistency and compute each output's load limit in place.
@@ -258,6 +265,7 @@ class Model:
             "data",
             "feedthrough",
             "reset",
+            "mixed_reset",
         ):
             raise ValueError(f"Unknown direction or role on {name}")
         cap = pin.capacitance
@@ -299,12 +307,21 @@ class Model:
                     or arc.sense not in ("positive_unate", "negative_unate", "non_unate")
                 ):
                     raise ValueError(f"Invalid combinational arc from {source} to {name}")
-        if pin.role == "reset":
+        if pin.role in ("reset", "mixed_reset"):
             # One physical pin must release reset on the same transition
             # for all related clocks, even if the internal paths invert.
-            edges = {edge for arc in pin.arcs.values() for edge in arc.tables}
+            edges = {
+                edge
+                for arc in pin.arcs.values()
+                for edge, tables in arc.tables.items()
+                if "recovery" in tables
+            }
             if output or len(edges) != 1 or not edges.issubset(Polarity.names):
                 raise ValueError(f"Expected one reset deassertion edge at {name}")
+            if pin.role == "mixed_reset" and not any(
+                "setup" in tables for arc in pin.arcs.values() for tables in arc.tables.values()
+            ):
+                raise ValueError(f"Missing synchronous checks on mixed reset {name}")
 
     def _validate_arc(self, name: str, arc: Arc, pin: Pin) -> Matrix:
         """Verify active polarities and collect output slew rows for load limiting.
@@ -324,8 +341,8 @@ class Model:
             Output transition rows for both polarities, empty for an input.
         """
         output = pin.direction == "output"
-        if pin.role == "reset":
-            if len(arc.tables) != 1 or arc.minimum:
+        if pin.role in ("reset", "mixed_reset"):
+            if not arc.tables or not arc.tables.keys() <= set(Polarity.names) or arc.minimum:
                 raise ValueError(f"Invalid reset check at {name}")
         elif set(arc.tables) != set(Polarity.names):
             raise ValueError(f"Missing polarity at {name}")
@@ -336,7 +353,15 @@ class Model:
         expected = set(pin.metrics)
         slews: Matrix = []
         for edge, tables in arc.tables.items():
-            if tables.keys() != expected:
+            if pin.role == "mixed_reset":
+                # Some hard blocks expose setup and hold for only one edge.
+                if tables.keys() not in (
+                    {"setup", "hold"},
+                    {"recovery", "removal"},
+                    {"setup", "hold", "recovery", "removal"},
+                ):
+                    raise ValueError(f"Incomplete mixed reset tables at {name}")
+            elif tables.keys() != expected:
                 raise ValueError(f"Incomplete tables at {name}")
             for matrix in tables.values():
                 if len(matrix) != len(rows) or any(

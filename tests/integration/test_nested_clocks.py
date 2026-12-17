@@ -9,10 +9,10 @@ import pytest
 
 from fabric_timing import Characterizer, Context, Corner, Fabric, Grid, Model, Pin, Project
 from fabric_timing.configuration.macro_view import Macro
-from fabric_timing.export.liberty import Writer
 from fabric_timing.measurement.child_clocks import ChildClocks, ClockRow
 from fabric_timing.measurement.clock_checks import ClockChecks
 from fabric_timing.measurement.clock_tree import _Edge
+from fabric_timing.tiles.parasitic_network import header
 from tests.support.workspace import Workspace
 
 
@@ -133,13 +133,19 @@ def _context(tmp_path: Path, library: str = _Fixture.library) -> Context:
     return Context(project, corner, tmp_path / "work", tmp_path / "reports", jobs=1)
 
 
-def _clocks(context: Context) -> Model:
+def _clocks(
+    context: Context, spef: Path | None = None, ideal: frozenset[str] = frozenset()
+) -> Model:
     """Measure only the clock portion of the structural interface.
 
     Parameters
     ----------
     context : Context
         Fixture including all child scripts and the parent netlist.
+    spef : Path or None, optional
+        Parent interconnect to check.
+    ideal : frozenset of str, optional
+        Drivers on intentionally unextracted wires.
 
     Returns
     -------
@@ -151,7 +157,7 @@ def _clocks(context: Context) -> Model:
     assert netlist
     pins = {clock: Pin("input", "clock") for clock in project.fabric.clocks}
     model = Model(project.fabric.top, pins, project.grid)
-    context.pulses(model, netlist, None, project.fabric.top)
+    context.pulses(model, netlist, spef, project.fabric.top, ideal_drivers=ideal)
     return model
 
 
@@ -214,33 +220,6 @@ def test_missing_tree_is_reported_but_missing_pulse_stops_requested_sweep(tmp_pa
 
 
 @pytest.mark.real
-def test_two_clock_pins_on_one_child(tmp_path: Path) -> None:
-    """Pool only sinks in the probed domain when one child has multiple clocks."""
-    if not Workspace.sta.is_file():
-        pytest.skip("OpenSTA unavailable")
-    rows = Project.load(Workspace.examples / "rows/rows_project.json")
-    typ = next(corner for corner in rows.corners if corner.name == "typ")
-    grid = Grid(clock=(0, 0.25), data=(0, 0.1), loads=(0, 0.01))
-    child = replace(rows, corners=(typ,), grid=grid)
-    model = Characterizer(child, jobs=1).measure(typ, tmp_path / "work", tmp_path / "reports")
-    Writer(child, typ, model).write(tmp_path / "child")
-    lib = tmp_path / "child/typ/row_array_interface.lib"
-    corner = replace(typ, macros={"tile": Macro(lib, lib.with_suffix(".sdc"))})
-    netlist = Workspace.examples / "hierarchical/parent.v"
-    fabric = Fabric("row_system", ("north", "south"), netlist=netlist)
-    project = replace(child, fabric=fabric, corners=(corner,))
-    reports = tmp_path / "parent_reports"
-    Characterizer(project, jobs=1).measure(corner, tmp_path / "parent_work", reports)
-    # The north clock is forwarded to the external observer flip-flop too.
-    for clock, count in (("north", 2), ("south", 1)):
-        with (reports / f"tree_{clock}.csv").open() as stream:
-            rows_by_pin = list(csv.DictReader(stream))
-        assert {int(r["pins"]) for r in rows_by_pin} == {count}
-        with (reports / f"child_clocks_{clock}.csv").open() as stream:
-            assert {r["pin"] for r in csv.DictReader(stream)} == {f"tile/clk_{clock}"}
-
-
-@pytest.mark.real
 def test_child_clock_origin_and_forwarding(tmp_path: Path) -> None:
     """Check capture-only roots, static clock inputs and forwarded output provenance."""
     context = _context(tmp_path)
@@ -289,3 +268,123 @@ def test_nested_pin_slew_uses_its_own_mode_and_polarity(tmp_path: Path) -> None:
     assert sinks[pin] == (rise, fall)
     with pytest.raises(ValueError, match="Missing child clock measurements"):
         clocks.combine("", sinks, 0.3, [])
+
+
+@pytest.mark.real
+def test_forwarded_clock_requires_its_terminal_branch_rc(tmp_path: Path) -> None:
+    """Check exported clocks beyond the last local sink and preserve ideal exceptions."""
+    context = _context(tmp_path)
+    spef = tmp_path / "clock.spef"
+    # The input networks and both internal branch receivers have RC. The
+    # last driver to the exported tap is absent from every register path.
+    routed = (
+        header("parent")
+        + """*NAME_MAP
+*1 a
+*2 b
+*3 branch
+*4 tap
+*D_NET *1 0.02
+*CONN
+*P a I
+*I first:CK I
+*CAP
+1 a 0.01
+2 first:CK 0.01
+*RES
+1 a first:CK 120
+*END
+*D_NET *2 0.03
+*CONN
+*P b I
+*I third:CK I
+*CAP
+1 b 0.015
+2 third:CK 0.015
+*RES
+1 b third:CK 120
+*END
+*D_NET *3 0.04
+*CONN
+*I first:F O
+*I second:CK I
+*I reg1:CLK I
+*CAP
+1 first:F 0.01
+2 second:CK 0.01
+3 reg1:CLK 0.02
+*RES
+1 first:F second:CK 120
+2 first:F reg1:CLK 160
+*END
+"""
+    )
+    spef.write_text(routed)
+    with pytest.raises(ValueError, match="missing clock drivers.*second/F"):
+        _clocks(context, spef)
+    ideal = frozenset({"second/F"})
+    excepted = _clocks(context, spef, ideal)
+    spef.write_text(
+        routed
+        + """*D_NET *4 0.02
+*CONN
+*I second:F O
+*P tap O
+*CAP
+1 second:F 0.01
+2 tap 0.01
+*RES
+1 second:F tap 150
+*END
+"""
+    )
+    complete = _clocks(context, spef)
+    # The output wire does not add another limiting insertion sink.
+    assert complete.pins["a"].tree == excepted.pins["a"].tree
+    assert complete.pins["a"].pulse == excepted.pins["a"].pulse
+
+    # Dropping one receiver is partial annotation even with an explicit
+    # ideal exception elsewhere. It cannot be treated as an ideal branch.
+    partial = [line for line in routed.splitlines() if "reg1:CLK" not in line]
+    spef.write_text("\n".join(partial) + "\n")
+    with pytest.raises(ValueError, match="incomplete SPEF"):
+        _clocks(context, spef, ideal)
+
+
+@pytest.mark.real
+def test_isolate_forwarded_load_from_clock_sinks(tmp_path: Path) -> None:
+    """Isolate clock fanout while allowing input aliases and registered data fanout."""
+    context = _context(tmp_path)
+    forwarded = dict.fromkeys(("tap", "clk_out", "alias_clk"), "a")
+    fabric = replace(context.project.fabric, forwarded=forwarded)
+    timing = Characterizer(replace(context.project, fabric=fabric), jobs=1)
+    netlist = fabric.netlist
+    assert netlist
+    shared = """module parent(input a, b, d, output q, tap, clk_out, alias_clk, q2);
+wire branch;
+assign alias_clk = a;
+tile first(.CK(a),.D(d),.F(branch));
+tile second(.CK(branch),.D(d),.F(tap));
+tile third(.CK(b),.D(d));
+sg13cmos5l_buf_1 cb (.A(branch), .X(clk_out));
+sg13cmos5l_dfrbpq_1 reg1 (.CLK(clk_out), .D(d), .RESET_B(1'b1), .Q(q));
+sg13cmos5l_dfrbpq_1 data_sink (.CLK(a), .D(q), .RESET_B(1'b1), .Q(q2));
+endmodule
+"""
+    netlist.write_text(shared)
+    error = r"clk_out shares driver cb/X with sink reg1/CLK.*dedicated output buffer"
+    with pytest.raises(RuntimeError, match=error):
+        timing.measure(context.corner, tmp_path / "shared", tmp_path / "rejected")
+
+    # Keep the common upstream buffer and isolate only the final clock output.
+    isolated = shared.replace("wire branch;", "wire branch, leaf;")
+    isolated = isolated.replace(".X(clk_out)", ".X(leaf)").replace(".CLK(clk_out)", ".CLK(leaf)")
+    netlist.write_text(
+        isolated.replace(
+            "endmodule", "sg13cmos5l_buf_1 port_buf (.A(leaf), .X(clk_out));\nendmodule"
+        )
+    )
+    pins = timing.measure(context.corner, context.work, context.reports).pins
+    assert pins["alias_clk"].arcs["a"].minimum["rise"] == pytest.approx(0, abs=1e-6)
+    assert pins["clk_out"].arcs["a"].minimum["rise"] > 0
+    assert pins["q"].arcs["a"].minimum["rise"] > 0

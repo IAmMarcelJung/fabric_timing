@@ -203,7 +203,7 @@ class Project:
         if not self.corners:
             raise ValueError("No corners")
         children = {name: m.cell for name, m in self.corners[0].macros.items()}
-        if children or self.fabric.resets or self.fabric.feedthroughs:
+        if children or self.fabric.resets or self.fabric.mixed_resets or self.fabric.feedthroughs:
             if self.fabric.source is not None or self.sampling:
                 raise ValueError("Macros, reset checks and feedthroughs require structural timing")
         if not all(math.isfinite(x) and x > 0 for x in (self.max_transition_ns, self.period_ns)):

@@ -187,6 +187,8 @@ class PulseAnalyzer:
         Child clock sinks and the timing tables of their internal paths.
     child_constraints : str, optional
         Per-instance constraint commands to apply on every fresh link.
+    forwarded : tuple of str, optional
+        Clock outputs reached from this source, for auditing extracted branches.
     """
 
     sta: Path
@@ -199,6 +201,7 @@ class PulseAnalyzer:
     cases: tuple[tuple[str, int], ...] = ()
     children: ChildClocks | None = None
     child_constraints: str = ""
+    forwarded: tuple[str, ...] = ()
 
     def measure(self, slews: tuple[float, ...]) -> tuple[list[float], list[float]]:
         """Measure minimum input pulse widths.
@@ -259,6 +262,8 @@ class PulseAnalyzer:
         )
         link += "\nset_cmd_units -time ns -capacitance pF\n"
         link += sta.cases(self.cases) + "\n" + self.child_constraints
+        outputs = " ".join(identifier(pin, bus=True) for pin in self.forwarded) if self.spef else ""
+        link += f"\nset clock_outputs {{{outputs}}}\n"
         macros = self.children.instances if self.children else ()
         probe = _ClockProbe.setup + ClockChecks.macro_pins(macros) + _ClockProbe.script
         port = identifier(self.clock, bus=True)

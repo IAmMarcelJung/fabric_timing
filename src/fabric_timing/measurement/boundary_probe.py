@@ -4,6 +4,7 @@ A separate virtual clock supplies the external data reference. Propagated
 clocks determine the actual launch and capture domains for each active pin.
 """
 
+import math
 import re
 from dataclasses import dataclass
 from typing import ClassVar, TypeAlias
@@ -11,10 +12,12 @@ from typing import ClassVar, TypeAlias
 from fabric_timing.configuration.settings import Fabric
 from fabric_timing.measurement.clock_checks import ClockChecks
 from fabric_timing.measurement.context import Context
+from fabric_timing.measurement.load_isolation import LoadIsolation
 
 GridPoint: TypeAlias = tuple[int, int, float, float, float]
-# (port, source clock, edge, analysis mode) -> (timing, transition), in ns.
-Sample: TypeAlias = dict[tuple[str, str, str, str], tuple[float, float]]
+# The key keeps asynchronous and synchronous checks separate on mixed resets.
+SampleKey: TypeAlias = tuple[str, str, str, str]
+Sample: TypeAlias = dict[SampleKey, tuple[float, float]]
 
 
 @dataclass(frozen=True)
@@ -68,7 +71,11 @@ if {[llength $outputs] || [llength $forwarded]} {
 }
 """
 
-    sweep: ClassVar[str] = r"""
+    sweep: ClassVar[str] = (
+        LoadIsolation.drivers
+        + r"""
+set data_output_drivers {}
+if {$feedthroughs} {set data_output_drivers [shared_output_drivers $outputs]}
 if {!$feedthroughs && [llength $inputs] && [llength $outputs]} {
     set feed [find_timing_paths -from [get_ports $inputs] -to [get_ports $outputs] -path_delay max]
     if {[llength $feed]} {error "Combinational I/O feedthrough requires enabling feedthroughs"}
@@ -78,15 +85,29 @@ foreach clock $sources {
     set root [get_clocks c$n]
     foreach name $inputs {
         set reset [dict exists $resets $name]
+        set port [get_ports $name]
         foreach edge {rise fall} {
             foreach mode {min max} {
-                set paths [find_timing_paths -$edge\_from [get_ports $name] -to $root -path_delay $mode]
-                if {![llength $paths]} {continue}
+                set paths [find_timing_paths -$edge\_from $port -to $root -path_delay $mode]
                 # Async and ordinary checks are different OpenSTA path groups.
                 # A mixed-use port can return a worst path in each group.
                 foreach candidate $paths {
+                    if {[dict size $data_output_drivers]} {
+                        foreach point [[$candidate path] pins] {
+                            set driver [get_full_name $point]
+                            if {[dict exists $data_output_drivers $driver]} {
+                                set output [dict get $data_output_drivers $driver]
+                                error "Output $output shares driver $driver with capture path from $name. Isolate the external load with an output buffer."
+                            }
+                        }
+                    }
                     set role [$candidate check_role]
-                    if {$reset} {
+                    set kind $mode
+                    if {$role in {recovery removal}} {
+                        if {!$reset} {
+                            error "Declare $name as an asynchronous reset with $edge deassertion"
+                        }
+                        set kind $role
                         set expected [expr {$mode eq "max" ? "recovery" : "removal"}]
                         if {$role ne $expected} {
                             error "Reset $name has $role on $clock, expected $expected"
@@ -97,13 +118,14 @@ foreach clock $sources {
                         if {[[$candidate target_clk_edge] transition] ne "^"} {
                             error "Falling-edge reset check on $name for $clock"
                         }
-                    } elseif {$role in {recovery removal}} {
-                        error "Declare $name as an asynchronous reset with $edge deassertion"
+                    } elseif {$reset && ![dict exists $mixed_resets $name]} {
+                        error "Reset $name has $role on $clock, use mixed_resets for both check types"
+                    } elseif {$role ni {setup hold}} {
+                        error "Unsupported input check $role at $name on $clock"
                     }
+                    set value [expr {($mode eq "max" ? $period : 0) - [get_property $candidate slack]}]
+                    puts "TIMING $name $clock $edge $kind $value 0"
                 }
-                set path [lindex $paths 0]
-                set value [expr {($mode eq "max" ? $period : 0) - [get_property $path slack]}]
-                puts "TIMING $name $clock $edge $mode $value 0"
             }
         }
     }
@@ -115,23 +137,28 @@ foreach clock $sources {
 if {$feedthroughs && [llength $inputs]} {
     set_input_transition 0 [get_ports $inputs]
 }
-set n 0
-foreach clock $sources {
-    set root [get_clocks c$n]
-    foreach name $outputs {
-        set port [get_ports $name]
+# The capture clock is the same virtual reference on every output. A
+# single query per domain and polarity retains the worst path per port.
+if {[llength $outputs]} {
+    set targets [get_ports $outputs]
+    set n 0
+    foreach clock $sources {
+        set root [get_clocks c$n]
         foreach edge {rise fall} {
             foreach mode {min max} {
-                set paths [find_timing_paths -from $root -to $port -path_delay $mode\_$edge]
-                if {![llength $paths]} {continue}
-                set last [lindex [get_property [lindex $paths 0] points] end]
-                set delay [get_property $last arrival]
-                set slew [get_property $port slew_max_$edge]
-                puts "TIMING $name $clock $edge $mode $delay $slew"
+                set paths [find_timing_paths -from $root -to $targets -path_delay $mode\_$edge \
+                    -group_path_count [llength $targets] -endpoint_path_count 1]
+                foreach path $paths {
+                    set port [get_property $path endpoint]
+                    set name [get_full_name $port]
+                    set delay [get_property [$path path] arrival]
+                    set slew [get_property $port slew_max_$edge]
+                    puts "TIMING $name $clock $edge $mode $delay $slew"
+                }
             }
         }
+        incr n
     }
-    incr n
 }
 foreach name $forwarded {
     foreach mode {min max} {
@@ -142,6 +169,7 @@ foreach name $forwarded {
     }
 }
 """
+    )
 
     def setup(self, clock: float, data: float, load: float) -> str:
         """Build one fresh linked timing session with consistent I/O conditions.
@@ -213,8 +241,15 @@ foreach name $forwarded {
         if raw.startswith("TIMING "):
             raw = "\n" + raw
         pattern = r"\nTIMING (\S+) (\S+) (\w+) (\w+) (\S+) (\S+)$"
-        for pin, clock, edge, mode, value, slew in re.findall(pattern, raw, re.MULTILINE):
-            result[pin, clock, edge, mode] = float(value), float(slew)
+        for marker in re.finditer(pattern, raw, re.MULTILINE):
+            pin, clock, edge, mode, value, slew = marker.groups()
+            key = pin, clock, edge, mode
+            if key in result:
+                raise ValueError(f"Duplicate measurement for {key}")
+            delay, transition = float(value), float(slew)
+            if not math.isfinite(delay) or not math.isfinite(transition):
+                raise ValueError(f"Nonfinite measurement for {key}")
+            result[key] = delay, transition
         for block in raw.split("\nFORWARD ")[1:]:
             lines = block.splitlines()
             pin, edge, mode = lines[0].split()
@@ -232,5 +267,8 @@ foreach name $forwarded {
             if f"{match[3]} {clock} (in)" not in block:
                 raise ValueError(f"Forwarded clock {pin} has the wrong source or edge")
             delay = float(match[2]) - (period / 2 if edge == "fall" else 0)
-            result[pin, clock, edge, mode] = delay, float(match[1])
+            transition = float(match[1])
+            if not math.isfinite(delay) or not math.isfinite(transition):
+                raise ValueError(f"Nonfinite forwarded clock at {pin}")
+            result[pin, clock, edge, mode] = delay, transition
         return result

@@ -102,6 +102,9 @@ class Context:
                 tuple(self.project.fabric.case_analysis.items()),
                 children=children,
                 child_constraints=constraints_tcl,
+                forwarded=tuple(
+                    pin for pin, root in self.project.fabric.forwarded.items() if root == clock
+                ),
             )
             pin = model.pins[clock]
             pin.pulse, pin.tree = analyzer.characterize(

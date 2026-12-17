@@ -120,11 +120,22 @@ release = Characterizer(project, jobs=4).generate("out/parent-api")
 |---|---|---|
 | `"forwarded": {"tap": "clk"}` | `--forwarded tap clk` | Non-inverting exported clock. The parent may also use a child's forwarded clock internally. |
 | `"resets": {"rst_n": "rise"}` | `--reset rst_n rise` | Measure recovery and removal on deassertion against rising clock edges. Use `fall` for active-high reset. |
+| `"mixed_resets": {"rst_n": "rise"}` | `--mixed-reset rst_n rise` | Preserve both reset release and synchronous checks on the same input. |
 | `"feedthroughs": true` | `--feedthroughs` | Measure active combinational data paths across the boundary, including ports shared with clocked paths. |
 | `"static": ["test"]` | `--static test` | Explicitly untimed control. Use [case analysis](static_modes.md) to select its level. |
 
-Reset assertion, reset-to-data feedthroughs and mixed reset/data roles are
-unsupported. An active data bypass stops the default structural run. With
+Use `resets` for a purely asynchronous control. If the same pin also feeds a
+synchronous bank input or a register D path, use `mixed_resets` instead.
+In Python this is `Fabric(..., mixed_resets={"rst_n": "rise"})`. The edge
+specifies release at the parent port, including any inversions inside.
+The flow requires both uses somewhere on a mixed pin and preserves just
+the checks present on each related clock and edge. For example, a bank with
+rising-only setup and hold and an active-low flip-flop reset can give four
+checks on the rising transition and none on the falling transition. Missing
+checks inside a child cannot be reconstructed from its other arcs.
+Asynchronous assertion timing and reset-to-output bypasses are unsupported.
+
+An active data bypass stops the default structural run. With
 feedthroughs enabled, a separate sweep varies data slew and load. Positive,
 negative and non-unate arcs carry their sense. For non-unate paths the late
 and early extrema are taken separately for each output polarity. On shared
@@ -132,6 +143,37 @@ outputs, the clocked sweep holds unrelated data transitions at zero and the
 data sweep holds unrelated clock transitions at zero. This cannot capture
 every simultaneous input transition. Negative guarded output minima are
 rejected.
+
+## Where a path starts and ends
+
+The parent exports the first capture and last launch visible at its pins.
+An input passing through gates to a registered child input includes those
+gates and the child's input constraint. A registered child output passing
+through gates to a parent output includes the launch delay and the gates.
+Ordinary parent registers compete with child paths. The limiting endpoint
+can differ for early and late analysis and for each polarity. A register in
+the middle separates two paths. Check the intervening register-to-register
+path on the expanded netlist, including the child companions.
+
+If data leaves a parent and returns to it, connect both ports in the enclosing
+netlist. Apply the parent SDC to that instance, propagate its clocks and
+include external loads, logic and RC there. STA combines the parent launch,
+outside logic and parent capture in a single path. Enable `feedthroughs`
+when a segment also traverses the parent combinationally. Such a segment
+gets its own input-to-output arc. A purely combinational feedback loop
+requires separate analysis. The boundary cannot represent an arbitrary
+cycle or the effect of one port's load on another internal data path.
+When a feedthrough output's driver also appears on a measured input
+capture path, generation stops. Isolate that output with its own buffer.
+Only the selected paths are checked. Inspect other fanout and loading
+in the expanded design.
+
+Keep the final driver of an exported clock separate from any internal
+clock sink. Upstream stages may be shared. A load on the last driver can
+change internal insertion, which has no output-load axis. The clock
+check rejects this shared driver. When checking a supplied SPEF, the
+clock sweep also traces the final branch to each forwarded output. Enable
+`clock_tree` for insertion tables and inspect any missing child trees.
 
 ## How to check the result
 
@@ -166,6 +208,26 @@ expanded design. The check cannot establish timing outside the swept range
 or prove internal setup and hold closure. Run STA on the expanded parent
 before handing off the pair.
 
+**Check the external driver as well as the pin waveform.** The grid
+prescribes arrival and slew at the input pin. The Liberty input capacitance
+places the whole load at one point. If resistance shields a large branch
+of the input wire, that approximation can delay the external driver and
+hide a hold violation. Compare input arrival, slew and slack with the actual
+launch FF and driver in both views. Replaying the expanded arrival and slew
+at the collapsed pin helps isolate this effect. For a sensitive pin, keep
+the expanded path for signoff. Moving the distributed input net outside
+the model requires recharacterization at the new receiver boundary so the
+wire and pin loads are counted once.
+
+Run the independent boundary checks from the repository root with OpenSTA
+on the path or selected by `STA`. The tests compare expanded and reloaded
+timing under external constraints. The feedback test also checks the gate
+netlist with wire RC and a control run that omits the companion.
+
+~~~bash
+uv run pytest -q tests/integration/test_{macro_integration,mixed_parent_paths,macro_feedback,reset_constraints,nested_clocks,parent_clock_paths}.py
+~~~
+
 ## Use the parent in LibreLane
 
 Select the measured Liberty for the corresponding macro and STA corner.
@@ -182,8 +244,19 @@ source [file join $root typ row_system_interface.sdc]
 ~~~
 
 For [several corners](../README.md#load-generated-views), map every active
-name and source `apply_corners.tcl`. Use propagated clocks for the post-CTS
-comparison and check `report_clock_latency -include_internal_latency`.
+name and source `apply_corners.tcl`. For post-CTS comparison first apply
+the system clock definitions and propagate the clocks. In OpenSTA 3.1.0,
+a first latency query can stop at a child input even when its forwarding
+arc drives more sinks. Force a full timing update before comparing the
+expanded and reloaded views. The parent provider and the generated
+`report_clock_arrivals.tcl` already request that update.
+
+~~~tcl
+set_propagated_clock [all_clocks]
+::sta::find_timing_cmd 0
+report_clock_latency -include_internal_latency -digits 9
+~~~
+
 The data arcs already include their path-specific clock delay. Adding that
 same insertion as clock latency would count it twice. Reload the companion
 after relinking. A standalone `write_sdc` dump can omit assigned delays.

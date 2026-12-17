@@ -8,6 +8,7 @@ import pytest
 
 from fabric_timing import Characterizer, Corner, Fabric, Grid, Macro, Project
 from fabric_timing.cli import main
+from fabric_timing.measurement.opensta import Sta
 from tests.support.model_report import record
 from tests.support.workspace import Workspace
 
@@ -61,6 +62,58 @@ def _project(child: Macro) -> Project:
 @pytest.mark.skipif(not Workspace.sta.is_file(), reason="OpenSTA unavailable")
 class TestHierarchy:
     """Check that the parent depends on the child companions at every link."""
+
+    def test_pipeline_stops_at_boundary_registers(self, tmp_path: Path, child: Macro) -> None:
+        """Change internal register paths without moving either boundary clock."""
+        template = """module pipe(input a,b,d0,d1,output q0,q1);
+wire x, y, w, z;
+sg13cmos5l_dfrbpq_1 first(.D(d0),.CLK(a),.RESET_B(1'b1),.Q(x));
+DELAY internal0(.A(x),.X(y));
+row last_row(.C(b),.D(y),.Q(q0));
+row first_row(.C(b),.D(d1),.Q(w));
+DELAY internal1(.A(w),.X(z));
+sg13cmos5l_dfrbpq_1 last(.D(z),.CLK(a),.RESET_B(1'b1),.Q(q1));
+endmodule
+"""
+        corner = Corner(
+            "typ", (Workspace.typical_lib,), macros={"first_row": child, "last_row": child}
+        )
+        sta = Sta(Workspace.sta, tmp_path / "compare")
+        interfaces = []
+        internal = []
+        for gate in ("buf_1", "dlygate4sd3_1"):
+            netlist = tmp_path / f"{gate}.v"
+            netlist.write_text(template.replace("DELAY", f"sg13cmos5l_{gate}"))
+            fabric = Fabric("pipe", ("a", "b"), netlist)
+            grid = Grid(clock=(0, 0.25), data=(0, 0.25), loads=(0, 0.02))
+            project = Project(fabric, (corner,), Workspace.sta, grid)
+            release = Characterizer(project).generate(tmp_path / gate)
+            pins = record(release, "typ")["pins"]
+            for pin, clock in (("d0", "a"), ("q0", "b"), ("d1", "b"), ("q1", "a")):
+                assert set(pins[pin]["arcs"]) == {clock}
+            interfaces.append(pins)
+            # Confirm the perturbation actually changes both internal paths.
+            link = sta.link((Workspace.typical_lib, child.liberty), netlist, "pipe", None)
+            report = sta.run(
+                link
+                + f"""
+foreach instance {{first_row last_row}} {{
+    set FABRIC_INSTANCE $instance
+    source {{{child.sdc}}}
+}}
+foreach c {{a b}} {{create_clock -name $c -period 10 [get_ports $c]}}
+set_propagated_clock [all_clocks]
+foreach {{src dst}} {{a b b a}} {{
+    set paths [find_timing_paths -from [get_clocks $src] -to [get_clocks $dst] -path_delay max]
+    puts "INTERNAL [get_property [lindex $paths 0] slack]"
+}}
+"""
+            )
+            slacks = [float(s.split()[1]) for s in report.splitlines() if s.startswith("INTERNAL ")]
+            assert len(slacks) == 2
+            internal.append(slacks)
+        assert all(a > b + 0.05 for a, b in zip(*internal, strict=True))
+        assert interfaces[0] == interfaces[1]
 
     def test_scoped_child_minima(self, tmp_path: Path, child: Macro) -> None:
         """Drop one SDC as a control and check only that instance's early timing moves."""

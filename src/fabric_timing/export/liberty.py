@@ -226,13 +226,15 @@ class Writer:
         for clock, arc in sorted(pin.arcs.items()):
             start = f'            timing () {{\n                related_pin : "{clock}";'
             if pin.direction == "input":
-                for metric in pin.metrics:
+                # The same control can reach a reset check and a synchronous
+                # register input. Each check has its own set of active edges.
+                for metric in ("setup", "hold", "recovery", "removal"):
+                    if not any(metric in tables for tables in arc.tables.values()):
+                        continue
                     yield start
                     yield f"                timing_type : {metric}_rising;"
                     for edge in Polarity.names:
-                        # The suffix refers to the clock. A reset check has
-                        # exactly one table, for the input's release edge.
-                        if pin.role == "reset" and edge not in arc.tables:
+                        if metric not in arc.tables.get(edge, {}):
                             continue
                         yield _table(
                             f"{edge}_constraint", "interface_check", arc.tables[edge][metric]
@@ -322,7 +324,7 @@ class Writer:
         folder = root / self.corner.name
         folder.mkdir(exist_ok=True, parents=True)
         prefix = folder / f"{self.model.name}_interface"
-        lib = "\n".join(self._lib()) + "\n"
+        header = ""
         sdc = minima(self.project, self.model, self.corner)
         scope = self.model.details.get("endpoint_coverage")
         if self.project.sampling is not None or isinstance(scope, dict):
@@ -330,9 +332,13 @@ class Writer:
             note = "Sampled registered paths only. Combinational bypasses are excluded."
             if isinstance(scope, dict) and scope.get("mode") == "local":
                 note += " Local placement required. See the coverage.json.gz report."
-            lib = f"/* {note} */\n{lib}"
+            header = f"/* {note} */\n"
             sdc = f"# {note}\n{sdc}"
-        prefix.with_suffix(".lib").write_text(lib)
+        with prefix.with_suffix(".lib").open("w") as stream:
+            stream.write(header)
+            for group in self._lib():
+                stream.write(group)
+                stream.write("\n")
         prefix.with_suffix(".sdc").write_text(sdc)
         if self.project.clock_tree and all(
             self.model.pins[name].tree for name in self.project.fabric.clocks

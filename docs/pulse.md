@@ -104,8 +104,11 @@ model requires rising-edge registers and non-inverting paths even when
 pulse and insertion measurements are disabled.
 
 With the wrapper linked and the clocks defined and propagated, run
-`report_clock_latency -include_internal_latency -digits 9` to see these
-contributions. The setup, hold and clock-to-output measurements already
+`::sta::find_timing_cmd 0` followed by
+`report_clock_latency -include_internal_latency -digits 9`. The timing
+update ensures the report includes sinks beyond
+[child forwarding arcs](hierarchical.md#use-the-parent-in-librelane).
+The setup, hold and clock-to-output measurements already
 include their individual physical clock paths. Leave that insertion out of
 any extra parent clock latency. The writer leaves `is_macro_cell` unset.
 OpenSTA 3.1 applies separate timing adjustments to cells marked as macros

@@ -137,6 +137,7 @@ def _direct_project(args: argparse.Namespace) -> Project:
         static=tuple(dict.fromkeys([*(args.static or []), *cases])),
         case_analysis=cases,
         resets=_pin_roles(args.reset),
+        mixed_resets=_pin_roles(args.mixed_reset),
         forwarded=_pin_roles(args.forwarded),
         feedthroughs=args.feedthroughs,
     )
@@ -180,6 +181,7 @@ def _project(args: argparse.Namespace) -> Project:
             args.lib,
             args.macro,
             args.reset,
+            args.mixed_reset,
             args.forwarded,
             args.feedthroughs,
             args.spef,
@@ -276,6 +278,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         metavar=("PIN", "EDGE"),
         action="append",
         help="Asynchronous reset and release edge (rise or fall), repeat for more",
+    )
+    direct.add_argument(
+        "--mixed-reset",
+        nargs=2,
+        metavar=("PIN", "EDGE"),
+        action="append",
+        help="Reset with additional synchronous checks and release edge (rise or fall)",
     )
     direct.add_argument(
         "--forwarded",

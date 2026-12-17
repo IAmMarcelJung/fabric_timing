@@ -84,6 +84,14 @@ dict for {name pin} $pins {
     }
     puts [join $fields "\t"]
 }
+# A forwarded output may branch off beyond the last internal sink. Trace
+# its drivers for SPEF coverage without treating the port as a register.
+foreach name $clock_outputs {
+    set vertex [lindex [[sta::find_pin $name] vertices] 0]
+    foreach rf {rise fall} {
+        foreach mode {min max} {insertion $vertex $mode $rf}
+    }
+}
 foreach node [dict keys $nodes] {puts "NODE $node"}
 if {$check_width} {
     set count [expr {[llength [all_registers -clock probe -clock_pins]] + [dict size $macro_clocks]}]

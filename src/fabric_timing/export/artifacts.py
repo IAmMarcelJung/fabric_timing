@@ -68,7 +68,9 @@ def save_measurement(model: Model, reports: Path, limit_ns: float) -> None:
         Transition threshold in ns used to derive the load limits.
     """
     with compressed_report(reports / "model.json.gz") as stream:
-        json.dump(asdict(model), stream, allow_nan=False)
+        # Walk the existing model one object at a time. asdict would make
+        # a deep copy of every matrix before writing the first byte.
+        json.dump(model, stream, default=vars, allow_nan=False)
     with (reports / "limits.csv").open("w", newline="") as output:
         writer = csv.writer(output)
         writer.writerow(("pin", "max_capacitance_pf", "max_transition_ns"))

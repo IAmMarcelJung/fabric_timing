@@ -6,13 +6,13 @@ negative and non-unate arcs before reducing to Liberty's output-edge tables.
 """
 
 import math
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from itertools import product
 from typing import ClassVar, TypeAlias
 
-from fabric_timing.domain.interface import Matrix, Model, Polarity
+from fabric_timing.domain.interface import Arc, Matrix, Model, Polarity
 from fabric_timing.measurement.boundary_probe import BoundaryProbe
+from fabric_timing.measurement.grid_sweep import Sweep
 
 # Source pin, output pin, input transition, output transition, min/max mode.
 _Path: TypeAlias = tuple[str, str, str, str, str]
@@ -51,6 +51,18 @@ def _sense(pairs: set[tuple[str, str]], source: str, pin: str) -> str:
     raise ValueError(f"Unsupported feedthrough polarities {source} to {pin}: {sorted(pairs)}")
 
 
+@dataclass(slots=True)
+class _Feed:
+    """Connect a measured input/output edge pair to its final table rows."""
+
+    upper: _Path
+    lower: _Path
+    late: Matrix
+    slew: Matrix
+    arc: Arc
+    edge: str
+
+
 @dataclass(frozen=True)
 class FeedthroughProbe:
     """Characterize enabled data feedthroughs of the expanded design.
@@ -84,8 +96,7 @@ if {[llength $inputs] && [llength $outputs]} {
                             [dict exists $resets $source]} {
                             error "Unsupported feedthrough from $source to $pin"
                         }
-                        set last [lindex [get_property $path points] end]
-                        set delay [get_property $last arrival]
+                        set delay [get_property [$path path] arrival]
                         set slew [get_property $port slew_max_$end]
                         puts "FEED $source $pin $start $end $mode $delay $slew"
                     }
@@ -126,21 +137,21 @@ if {[llength $inputs] && [llength $outputs]} {
                 sample[key] = values
         return sample
 
-    def apply(self, model: Model, pool: ThreadPoolExecutor) -> None:
-        """Populate data arcs after the ordinary registered boundary sweep.
+    def _allocate(self, model: Model, reference: _Sample) -> list[_Feed]:
+        """Resolve input senses once and allocate delay and slew matrices.
 
         Parameters
         ----------
         model : Model
-            Destination with all clock-related checks and delays in place.
-        pool : ThreadPoolExecutor
-            Worker pool bounded by the requested characterization parallelism.
+            Destination including the previously measured registered arcs.
+        reference : dict
+            First set of active timing paths.
+
+        Returns
+        -------
+        list of _Feed
+            Fixed source and destination keys for each active polarity.
         """
-        points = list(product(model.grid.data, model.grid.loads))
-        samples = dict(zip(points, pool.map(self._measure, points), strict=True))
-        reference = samples[points[0]]
-        if any(sample.keys() != reference.keys() for sample in samples.values()):
-            raise ValueError("Feedthrough coverage changes across the grid")
         arcs: dict[tuple[str, str], set[tuple[str, str]]] = {}
         for source, pin, start, end, mode in reference:
             other = "min" if mode == "max" else "max"
@@ -148,54 +159,51 @@ if {[llength $inputs] && [llength $outputs]} {
                 raise ValueError(f"Incomplete min/max feedthrough from {source} to {pin}")
             arcs.setdefault((source, pin), set()).add((start, end))
         model.details["feedthroughs"] = len(arcs)
+        feeds = []
+        columns = len(model.grid.loads)
         for (source, pin), pairs in sorted(arcs.items()):
             sense = _sense(pairs, source, pin)
             if not model.pins[source].arcs:
                 model.pins[source].role = "feedthrough"
             for edge in Polarity.names:
-                starts = [start for start in Polarity.names if (start, edge) in pairs]
-                self._record(model, samples, source, pin, starts, edge, sense)
+                late = [[-math.inf] * columns for _ in model.grid.data]
+                slew = [[-math.inf] * columns for _ in model.grid.data]
+                model.edge(pin, source, edge, first=late, second=slew, early=math.inf, sense=sense)
+                arc = model.pins[pin].arcs[source]
+                # Both starting polarities of a non-unate path contribute
+                # to the same output tables and early bound.
+                for start in Polarity.names:
+                    if (start, edge) in pairs:
+                        upper = source, pin, start, edge, "max"
+                        lower = source, pin, start, edge, "min"
+                        feeds.append(_Feed(upper, lower, late, slew, arc, edge))
+        return feeds
 
-    def _record(
-        self,
-        model: Model,
-        samples: dict[_Point, _Sample],
-        source: str,
-        pin: str,
-        starts: list[str],
-        edge: str,
-        sense: str,
-    ) -> None:
-        """Reduce all active starting edges to one output-polarity table.
+    def apply(self, model: Model, sweep: Sweep) -> None:
+        """Reduce feedthrough samples directly into the interface model.
 
         Parameters
         ----------
         model : Model
-            Destination for the measured arc.
-        samples : dict
-            Fresh measurements for the complete data slew and load grid.
-        source, pin : str
-            Input and output port names.
-        starts : list of str
-            Permitted starting edges, both edges for a non-unate path.
-        edge, sense : str
-            Output polarity and Liberty timing sense.
+            Destination with all clock-related checks and delays in place.
+        sweep : Sweep
+            Bounded queue shared with the registered sweep.
         """
+        points = product(model.grid.data, model.grid.loads)
         margin = self.boundary.context.corner.margin_ns
-        late: Matrix = []
-        slew: Matrix = []
-        early = math.inf
-        for data in model.grid.data:
-            late.append([])
-            slew.append([])
-            for load in model.grid.loads:
-                sample = samples[data, load]
-                # A non-unate table is indexed by the output edge alone.
-                # Preserve the latest delay and earliest assigned minimum
-                # even if they arise from opposite starting transitions.
-                upper = [sample[source, pin, start, edge, "max"] for start in starts]
-                lower = [sample[source, pin, start, edge, "min"][0] for start in starts]
-                late[-1].append(max(value for value, _ in upper) + margin)
-                slew[-1].append(max(value for _, value in upper))
-                early = min(early, min(lower))
-        model.edge(pin, source, edge, first=late, second=slew, early=early - margin, sense=sense)
+        expected: set[_Path] = set()
+        feeds: list[_Feed] = []
+        for index, (_, sample) in enumerate(sweep.run(self._measure, points)):
+            if index == 0:
+                expected = set(sample)
+                feeds = self._allocate(model, sample)
+            elif sample.keys() != expected:
+                raise ValueError("Feedthrough coverage changes across the grid")
+            row, col = divmod(index, len(model.grid.loads))
+            for path in feeds:
+                latest, transition = sample[path.upper]
+                early = sample[path.lower][0] - margin
+                path.late[row][col] = max(path.late[row][col], latest + margin)
+                path.slew[row][col] = max(path.slew[row][col], transition)
+                if early < path.arc.minimum[path.edge]:
+                    path.arc.minimum[path.edge] = early

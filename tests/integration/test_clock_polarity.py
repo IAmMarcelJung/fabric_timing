@@ -56,6 +56,12 @@ endmodule
 class TestClockPolarity:
     """Check both providers through publication and OpenSTA model readback."""
 
+    def test_external_load_on_internal_clock(self, tmp_path: Path, sampled: bool) -> None:
+        """Check the final driver before a standalone child becomes a hard macro."""
+        project = _ladder(tmp_path, sampled, register="clk_out")
+        with pytest.raises(RuntimeError, match="shares driver .* with sink far/CLK"):
+            Characterizer(project).generate(tmp_path / "out")
+
     @pytest.mark.parametrize("pulse", [False, True])
     def test_one_inverted_register(self, tmp_path: Path, sampled: bool, pulse: bool) -> None:
         """Reject a falling source edge even beside a valid rising-edge register."""

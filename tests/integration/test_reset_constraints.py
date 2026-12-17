@@ -109,6 +109,117 @@ foreach clk {a b} {
 class TestResetChecks:
     """Verify release-edge coverage and reject incompatible control declarations."""
 
+    def test_synchronous_and_asynchronous_checks(self, tmp_path: Path) -> None:
+        """Preserve both check families with different coverage on the two clocks."""
+        base = _project(tmp_path, mixed=True)
+        project = replace(
+            base,
+            fabric=replace(base.fabric, resets={"r": "fall"}, mixed_resets={"rn": "rise"}),
+        )
+        child = Characterizer(project).generate(tmp_path / "child")
+        inner = child / "typ/bank_interface.lib"
+        wrapper = tmp_path / "parent.v"
+        wrapper.write_text("""module parent(input a,b,d,rn,r, output x,y,z,tap);
+wire clock, release_n;
+sg13cmos5l_buf_1 clkbuf(.A(a),.X(clock));
+sg13cmos5l_buf_1 rstbuf(.A(rn),.X(release_n));
+bank dut(.a(clock),.b(b),.d(d),.rn(release_n),.r(r),.x(x),.y(y),.z(z),.tap(tap));
+endmodule
+""")
+        parent = replace(
+            project,
+            fabric=replace(project.fabric, top="parent", netlist=wrapper),
+            corners=(
+                replace(
+                    project.corners[0], macros={"dut": Macro(inner, inner.with_suffix(".sdc"))}
+                ),
+            ),
+            clock_tree=True,
+        )
+        release = Characterizer(parent).generate(tmp_path / "outer")
+        outer = release / "typ/parent_interface.lib"
+        shell = tmp_path / "shell.v"
+        shell.write_text("""module shell(input a,b,d,rn,r, output x,y,z,tap);
+parent dut(.a(a),.b(b),.d(d),.rn(rn),.r(r),.x(x),.y(y),.z(z),.tap(tap));
+endmodule
+""")
+        checks = record(release, "typ")["pins"]["rn"]["arcs"]
+        assert set(checks["a"]["tables"]["rise"]) == {"setup", "hold", "recovery", "removal"}
+        assert set(checks["a"]["tables"]["fall"]) == {"setup", "hold"}
+        assert set(checks["b"]["tables"]) == {"rise"}
+        assert set(checks["b"]["tables"]["rise"]) == {"recovery", "removal"}
+        sta = Sta(Workspace.sta, tmp_path / "compare")
+        expanded = sta.link((Workspace.typical_lib, inner), wrapper, "parent", None)
+        collapsed = sta.link((outer,), shell, "shell", None)
+        for clock in project.grid.clock:
+            for data in project.grid.data:
+                reference = _measure(sta, expanded, clock, data)
+                assert len(reference) == 10
+                assert _measure(sta, collapsed, clock, data) == pytest.approx(reference, abs=1e-5)
+
+    def test_one_sided_bank_reset(self, tmp_path: Path) -> None:
+        """Retain a bank's rising-only synchronous checks alongside a flat reset."""
+        base = _project(tmp_path)
+        bank = tmp_path / "sync.lib"
+        bank.write_text("""library(sync) {
+    time_unit : "1ns";
+    capacitive_load_unit (1,pf);
+    delay_model : table_lookup;
+    input_threshold_pct_rise : 50;
+    input_threshold_pct_fall : 50;
+    output_threshold_pct_rise : 50;
+    output_threshold_pct_fall : 50;
+    slew_lower_threshold_pct_rise : 20;
+    slew_lower_threshold_pct_fall : 20;
+    slew_upper_threshold_pct_rise : 80;
+    slew_upper_threshold_pct_fall : 80;
+    cell(sync) {
+        pin(clk) { direction : input; clock : true; capacitance : 0.003; }
+        pin(release_n) {
+            direction : input;
+            capacitance : 0.004;
+            timing() {
+                related_pin : "clk";
+                timing_type : setup_rising;
+                rise_constraint(scalar) { values("0.38"); }
+            }
+            timing() {
+                related_pin : "clk";
+                timing_type : hold_rising;
+                rise_constraint(scalar) { values("0.16"); }
+            }
+        }
+    }
+}
+""")
+        netlist = tmp_path / "bank.v"
+        netlist.write_text(
+            netlist.read_text().replace("endmodule", "sync mem(.clk(a),.release_n(rn));\nendmodule")
+        )
+        project = replace(
+            base,
+            fabric=replace(base.fabric, resets={"r": "fall"}, mixed_resets={"rn": "rise"}),
+            corners=(replace(base.corners[0], macros={"mem": Macro(bank)}),),
+            clock_tree=True,
+        )
+        release = Characterizer(project).generate(tmp_path / "outer")
+        tables = record(release, "typ")["pins"]["rn"]["arcs"]["a"]["tables"]
+        assert set(tables) == {"rise"}
+        checks = tables["rise"]
+        assert set(checks) == {"setup", "hold", "recovery", "removal"}
+        for key, value in (("setup", 0.38), ("hold", 0.16)):
+            for row in checks[key]:
+                assert row == pytest.approx([value] * len(project.grid.clock), abs=1e-5)
+
+    def test_mixed_reset_requires_both_roles(self, tmp_path: Path) -> None:
+        """Reject ambiguous declarations and a missing synchronous path."""
+        project = _project(tmp_path)
+        with pytest.raises(ValueError, match="one reset declaration"):
+            replace(project.fabric, mixed_resets={"rn": "rise"})
+        fabric = replace(project.fabric, resets={"r": "fall"}, mixed_resets={"rn": "rise"})
+        with pytest.raises(ValueError, match="Missing synchronous checks"):
+            Characterizer(replace(project, fabric=fabric)).generate(tmp_path / "invalid")
+
     def test_release_checks_survive_hierarchy(self, tmp_path: Path) -> None:
         """Compare every check on the netlist, exported cell and a second export."""
         project = _project(tmp_path)

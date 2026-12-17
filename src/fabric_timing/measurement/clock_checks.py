@@ -3,6 +3,8 @@
 from collections.abc import Mapping
 from typing import ClassVar
 
+from fabric_timing.measurement.load_isolation import LoadIsolation
+
 
 class ClockChecks:
     """Check clock phase independently of optional pulse and insertion reports.
@@ -83,7 +85,8 @@ foreach instance $macro_instances {
         return code
 
     _script: ClassVar[str] = r"""
-proc check_clock_edges {pin role root} {
+set clock_output_drivers [shared_output_drivers [dict keys $forwarded_roots]]
+proc check_clock_edges {pin role root sink} {
     set name [get_full_name $pin]
     set vertex [lindex [$pin vertices] 0]
     foreach edge {rise fall} {
@@ -99,6 +102,15 @@ proc check_clock_edges {pin role root} {
             }
             if {[$start edge] ne [$path edge]} {
                 error "Inverted $role at $name from $root requires opposite-edge timing arcs"
+            }
+            if {$sink && [dict size $::clock_output_drivers]} {
+                foreach point [$path pins] {
+                    set driver [get_full_name $point]
+                    if {[dict exists $::clock_output_drivers $driver]} {
+                        set port [dict get $::clock_output_drivers $driver]
+                        error "Forwarded clock $port shares driver $driver with sink $name. Add a dedicated output buffer to isolate the external load."
+                    }
+                }
             }
             $it finish
         }
@@ -116,7 +128,7 @@ dict for {name info} $macro_clocks {
     if {[llength [get_property $pin clocks]] != 1} {
         error "Expected one active source for child clock $name"
     }
-    check_clock_edges $pin "child clock" ""
+    check_clock_edges $pin "child clock" "" [lindex $info 2]
 }
 foreach pin [all_registers -clock [all_clocks] -edge_triggered -clock_pins] {
     if {[dict exists $child_clock_pins [get_full_name $pin]]} {continue}
@@ -126,13 +138,13 @@ foreach pin [all_registers -clock [all_clocks] -edge_triggered -clock_pins] {
         set root [dict get $register_roots $name]
         dict unset register_roots $name
     }
-    check_clock_edges $pin "register clock" $root
+    check_clock_edges $pin "register clock" $root 1
 }
 if {[dict size $register_roots]} {
     error "Missing register clock at [lindex [dict keys $register_roots] 0]"
 }
 dict for {port root} $forwarded_roots {
-    check_clock_edges [sta::find_pin $port] "forwarded clock" $root
+    check_clock_edges [sta::find_pin $port] "forwarded clock" $root 0
 }
 """
 
@@ -166,5 +178,6 @@ dict for {port root} $forwarded_roots {
         return (
             f"\nset register_roots {{{sinks}}}\nset forwarded_roots {{{outputs}}}\n"
             + cls.macro_pins(macros)
+            + LoadIsolation.drivers
             + cls._script
         )

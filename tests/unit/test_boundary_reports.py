@@ -92,3 +92,9 @@ FORWARD tap fall max
         BoundaryProbe._parse(report.replace("clk[1] (in)", "clk[2] (in)"), fabric, 20)
     with pytest.raises(ValueError, match="positive-unate"):
         BoundaryProbe._parse(report.replace("v tap", "^ tap"), fabric, 20)
+    with pytest.raises(ValueError, match="Duplicate measurement"):
+        BoundaryProbe._parse(report + "\nTIMING d clk[1] rise min -0.5 0", fabric, 20)
+    with pytest.raises(ValueError, match="Nonfinite measurement"):
+        BoundaryProbe._parse(report.replace("-0.5", "nan"), fabric, 20)
+    with pytest.raises(ValueError, match="Nonfinite forwarded clock"):
+        BoundaryProbe._parse(report.replace("10.5", "inf"), fabric, 20)

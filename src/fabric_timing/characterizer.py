@@ -7,6 +7,7 @@ after all requested corners agree on the interface and pass readback.
 from __future__ import annotations
 
 import tempfile
+from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 
@@ -14,13 +15,33 @@ from fabric_timing.configuration.settings import Corner, Project
 from fabric_timing.domain.interface import Model
 from fabric_timing.export.artifacts import save_manifest, save_measurement
 from fabric_timing.export.liberty import Writer
-from fabric_timing.export.readback import check
+from fabric_timing.export.readback import ArcKey, check, expected_minima
 from fabric_timing.export.sdc import loader
 from fabric_timing.hierarchical.boundary_readback import verify_parent
 from fabric_timing.hierarchical.parent_provider import Hierarchical
 from fabric_timing.measurement.context import Context, Provider
 from fabric_timing.measurement.structural import Structural
 from fabric_timing.programmable.mapped_routes import ProgrammableProvider
+
+
+def _coverage(model: Model) -> Iterator[tuple[str, ...]]:
+    """Describe corner-independent connectivity, including each reset check.
+
+    Parameters
+    ----------
+    model : Model
+        Validated interface for one corner.
+
+    Yields
+    ------
+    tuple of str
+        Pin roles and active checks in stable order without electrical values.
+    """
+    for name, pin in sorted(model.pins.items()):
+        yield name, pin.direction, pin.role
+        for source, arc in sorted(pin.arcs.items()):
+            for edge, metrics in sorted(arc.tables.items()):
+                yield name, source, arc.sense or "", edge, *sorted(metrics)
 
 
 class Characterizer:
@@ -153,35 +174,30 @@ class Characterizer:
             work = Path(tmp)
             root = work / "release"
             records = {}
+            minima: dict[ArcKey, float] = {}
             reference = None
             for corner in selected:
                 reports = root / "reports" / corner.name
                 print(f"{corner.name}  characterizing {self.project.fabric.top}", flush=True)
                 model = self.measure(corner, work / corner.name, reports)
-                # Compare connectivity only. Electrical values vary with PVT.
-                connectivity = {
-                    name: (
-                        pin.direction,
-                        pin.role,
-                        tuple(
-                            (source, arc.sense, tuple(sorted(arc.tables)))
-                            for source, arc in sorted(pin.arcs.items())
-                        ),
-                    )
-                    for name, pin in model.pins.items()
-                }
-                if reference is not None and reference != connectivity:
-                    raise ValueError("Pin roles or clock connectivity differ between views")
-                reference = connectivity
+                if len(selected) > 1:
+                    if reference is None:
+                        reference = tuple(_coverage(model))
+                    elif reference != tuple(_coverage(model)):
+                        raise ValueError("Pin roles or clock connectivity differ between views")
                 records[corner.name] = Writer(self.project, corner, model).write(root)
+                minima.update(expected_minima(model, corner))
                 if corner.macros:
                     print(f"{corner.name}  verifying reloaded parent interface", flush=True)
                     verify_parent(
                         self.project, corner, model, root, work / corner.name / "reload", self.jobs
                     )
+                # The next corner may be large. Only connectivity, provenance
+                # and the scalar early bounds are needed after this point.
+                del model
 
             (root / "apply_corners.tcl").write_text(loader(self.project))
-            check(self.project, selected, root, work)
+            check(self.project, selected, root, work, minima)
             save_manifest(self.project, root, records)
             root.rename(destination)
         return destination

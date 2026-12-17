@@ -1,12 +1,11 @@
 """Verify the assembled corner set in a fresh OpenSTA process before publication."""
 
-import gzip
-import json
 from collections.abc import Sequence
 from pathlib import Path
 from typing import ClassVar, TypeAlias
 
 from fabric_timing.configuration.settings import Corner, Project
+from fabric_timing.domain.interface import Model
 from fabric_timing.measurement.opensta import Sta
 
 # Corner, source input, destination pin and output polarity uniquely identify a minimum.
@@ -65,7 +64,36 @@ foreach src $sources {
         return observed
 
 
-def check(project: Project, corners: Sequence[Corner], root: Path, work: Path) -> None:
+def expected_minima(model: Model, corner: Corner) -> dict[ArcKey, float]:
+    """Keep only the early bounds for the final multi-corner check.
+
+    Parameters
+    ----------
+    model : Model
+        Measured pin tables, still in memory before publication.
+    corner : Corner
+        View associated with these assignments.
+
+    Returns
+    -------
+    dict
+        Expected input-to-output and clock-to-output minima in ns.
+    """
+    return {
+        (corner.name, source, pin, edge): minimum
+        for pin, spec in model.pins.items()
+        for source, arc in spec.arcs.items()
+        for edge, minimum in arc.minimum.items()
+    }
+
+
+def check(
+    project: Project,
+    corners: Sequence[Corner],
+    root: Path,
+    work: Path,
+    expected: dict[ArcKey, float],
+) -> None:
     """Link the generated libraries and verify all minimum-delay assignments.
 
     Parameters
@@ -78,6 +106,8 @@ def check(project: Project, corners: Sequence[Corner], root: Path, work: Path) -
         Staged Liberty, Tcl and measurement files.
     work : Path
         Scratch directory for a fresh wrapper and OpenSTA process.
+    expected : dict
+        Minimum delays retained from the independent corner measurements.
 
     Raises
     ------
@@ -93,18 +123,11 @@ def check(project: Project, corners: Sequence[Corner], root: Path, work: Path) -
     design = test / "link.v"
     design.write_text(f"module {top}(); {fabric.top} dut (); endmodule\n")
     lines = ["define_corners " + " ".join(corner.name for corner in corners)]
-    expected: dict[ArcKey, float] = {}
     sources = set(fabric.clocks)
+    sources.update(key[1] for key in expected)
     for corner in corners:
         path = root / corner.name / f"{fabric.top}_interface.lib"
         lines.append(f"read_liberty -corner {corner.name} {{{path}}}")
-        with gzip.open(root / "reports" / corner.name / "model.json.gz", "rt") as fp:
-            model = json.load(fp)
-        for pin, attributes in model["pins"].items():
-            for source, arc in attributes["arcs"].items():
-                for edge, minimum in arc["minimum"].items():
-                    sources.add(source)
-                    expected[corner.name, source, pin, edge] = minimum
     lines.extend(
         [
             f"read_verilog {{{design}}}",

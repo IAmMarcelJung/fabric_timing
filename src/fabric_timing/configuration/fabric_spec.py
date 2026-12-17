@@ -52,6 +52,9 @@ class Fabric:
         Asynchronous inputs and their deasserting edge, rise or fall.
     feedthroughs : bool, optional
         Measure active combinational data paths between input and output ports.
+    mixed_resets : dict of str to str, optional
+        Inputs with both synchronous checks and asynchronous reset release.
+        Supply the asynchronous deassertion edge for each such input.
     """
 
     top: str
@@ -71,6 +74,7 @@ class Fabric:
     require_tile_spef: InitVar[bool] = False
     resets: dict[str, str] = field(default_factory=dict)
     feedthroughs: bool = False
+    mixed_resets: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(
         self, tile_dir: Path | None, tile_rc: str | None, require_tile_spef: bool
@@ -123,7 +127,9 @@ class Fabric:
         CaseAnalysis.validate(self.case_analysis, self.static)
         if type(self.feedthroughs) is not bool:
             raise ValueError("feedthroughs must be boolean")
-        for name, edge in self.resets.items():
+        if self.resets.keys() & self.mixed_resets.keys():
+            raise ValueError("Choose one reset declaration per pin")
+        for name, edge in (self.resets | self.mixed_resets).items():
             identifier(name, bus=True)
             if edge not in ("rise", "fall"):
                 raise ValueError(f"Reset {name} needs a rise or fall deassertion edge")
