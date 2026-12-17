@@ -140,6 +140,16 @@ class Writer:
                 grid.loads,
             ),
         ]
+        if any(arc.sense for pin in self.model.pins.values() for arc in pin.arcs.values()):
+            axes.append(
+                (
+                    "interface_feedthrough",
+                    "input_net_transition",
+                    grid.data,
+                    "total_output_net_capacitance",
+                    grid.loads,
+                )
+            )
         for name, x, xs, y, ys in axes:
             yield f"""    lu_table_template ({name}) {{
         variable_1 : {x};
@@ -201,7 +211,7 @@ class Writer:
 
     @staticmethod
     def _timing(pin: Pin) -> Iterator[str]:
-        """Emit input checks or output propagation groups per source clock.
+        """Emit input checks or output propagation groups per related input.
 
         Parameters
         ----------
@@ -211,30 +221,34 @@ class Writer:
         Yields
         ------
         str
-            Timing attributes and tables in deterministic clock order.
+            Timing attributes and tables in deterministic source order.
         """
         for clock, arc in sorted(pin.arcs.items()):
             start = f'            timing () {{\n                related_pin : "{clock}";'
             if pin.direction == "input":
-                for metric in ("setup", "hold"):
+                for metric in pin.metrics:
                     yield start
                     yield f"                timing_type : {metric}_rising;"
                     for edge in Polarity.names:
+                        # The suffix refers to the clock. A reset check has
+                        # exactly one table, for the input's release edge.
+                        if pin.role == "reset" and edge not in arc.tables:
+                            continue
                         yield _table(
                             f"{edge}_constraint", "interface_check", arc.tables[edge][metric]
                         )
                     yield "            }"
             else:
                 yield start
-                kind, sense = (
-                    ("combinational", "positive_unate")
-                    if pin.role == "forwarded"
-                    else ("rising_edge", "non_unate")
-                )
+                kind, sense, template = "rising_edge", "non_unate", "interface_delay"
+                if arc.sense is not None:
+                    kind, sense, template = "combinational", arc.sense, "interface_feedthrough"
+                elif pin.role == "forwarded":
+                    kind, sense = "combinational", "positive_unate"
                 yield f"                timing_type : {kind};\n                timing_sense : {sense};"
                 for edge in Polarity.names:
-                    yield _table("cell_" + edge, "interface_delay", arc.tables[edge]["late"])
-                    yield _table(edge + "_transition", "interface_delay", arc.tables[edge]["slew"])
+                    yield _table("cell_" + edge, template, arc.tables[edge]["late"])
+                    yield _table(edge + "_transition", template, arc.tables[edge]["slew"])
                 yield "            }"
 
     def _lib(self) -> Iterator[str]:
@@ -253,8 +267,9 @@ class Writer:
     voltage_unit : "1V";
     current_unit : "1uA";
     capacitive_load_unit (1, pF);
-    pulling_resistance_unit : "1kohm";
-    /* Registered boundary. Apply the matched minimum-delay SDC after link. */"""
+    pulling_resistance_unit : "1kohm";"""
+        label = "Structural" if self.project.fabric.feedthroughs else "Registered"
+        yield f"    /* {label} boundary. Apply the matched minimum-delay SDC after link. */"
         for key, value in self.meta.items():
             yield f"    {key} : {value};"
         yield f"""    operating_conditions ({corner}) {{

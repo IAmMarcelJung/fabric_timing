@@ -14,6 +14,7 @@ from pathlib import Path
 from fabric_timing.characterizer import Characterizer
 from fabric_timing.configuration.case_analysis import CaseAnalysis
 from fabric_timing.configuration.inputs import resolve_sta
+from fabric_timing.configuration.macro_view import Macro
 from fabric_timing.configuration.register_cell import RegisterCell
 from fabric_timing.configuration.route_settings import Sampling
 from fabric_timing.configuration.settings import Corner, Fabric, Project
@@ -60,6 +61,27 @@ def _provider(folder: Path) -> Provider:
         return provider
     finally:
         sys.path.remove(str(root))
+
+
+def _pin_roles(entries: list[list[str]] | None) -> dict[str, str]:
+    """Keep repeated pin options distinct and reject duplicate declarations.
+
+    Parameters
+    ----------
+    entries : list of list of str or None
+        Pin paired with its deasserting edge or source clock.
+
+    Returns
+    -------
+    dict
+        Declared pin roles for the structural fabric.
+    """
+    roles: dict[str, str] = {}
+    for pin, value in entries or ():
+        if pin in roles:
+            raise ValueError(f"Duplicate pin declaration for {pin}")
+        roles[pin] = value
+    return roles
 
 
 def _direct_project(args: argparse.Namespace) -> Project:
@@ -114,14 +136,22 @@ def _direct_project(args: argparse.Namespace) -> Project:
         require_tile_spef=args.require_tile_spef,
         static=tuple(dict.fromkeys([*(args.static or []), *cases])),
         case_analysis=cases,
+        resets=_pin_roles(args.reset),
+        forwarded=_pin_roles(args.forwarded),
+        feedthroughs=args.feedthroughs,
     )
     name = args.corners[0] if args.corners else "nominal"
-    corner = Corner(name, tuple(args.lib))
+    macros = {}
+    for instance, library, script in args.macro or ():
+        if instance in macros:
+            raise ValueError(f"Duplicate child instance {instance}")
+        macros[instance] = Macro(Path(library), None if script == "-" else Path(script))
+    corner = Corner(name, tuple(args.lib), macros=macros)
     return Project(
         fabric,
         (corner,),
         resolve_sta(args.sta),
-        clock_tree=args.clock_tree,
+        clock_tree=True if args.clock_tree else None,
         pulse=not args.no_pulse,
         use_spef=not args.no_spef,
         sampling=sampling,
@@ -148,6 +178,10 @@ def _project(args: argparse.Namespace) -> Project:
             args.top,
             args.clock,
             args.lib,
+            args.macro,
+            args.reset,
+            args.forwarded,
+            args.feedthroughs,
             args.spef,
             args.tile_dir,
             args.tile_rc,
@@ -207,6 +241,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--lib", type=Path, action="append", help="Cell Liberty at this PVT, repeat for more"
     )
     direct.add_argument("--spef", type=Path, help="Flat or parent SPEF")
+    direct.add_argument(
+        "--macro",
+        nargs=3,
+        metavar=("INSTANCE", "LIBERTY", "SDC"),
+        action="append",
+        help="Hard child and trusted companion Tcl, repeat for more. Use - for Liberty only.",
+    )
     direct.add_argument("--tile-dir", type=Path, help="Directory of mapped tile views")
     direct.add_argument("--tile-rc", help="Extraction name for discovered tiles (default nom)")
     direct.add_argument(
@@ -229,6 +270,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Tie a control on isolated register copies",
     )
     direct.add_argument("--static", action="append", help="Untimed pin, repeat for more")
+    direct.add_argument(
+        "--reset",
+        nargs=2,
+        metavar=("PIN", "EDGE"),
+        action="append",
+        help="Asynchronous reset and release edge (rise or fall), repeat for more",
+    )
+    direct.add_argument(
+        "--forwarded",
+        nargs=2,
+        metavar=("OUTPUT", "CLOCK"),
+        action="append",
+        help="Non-inverting forwarded clock output and source pin, repeat for more",
+    )
+    direct.add_argument(
+        "--feedthroughs", action="store_true", help="Measure combinational data paths across ports"
+    )
     direct.add_argument("--no-pulse", action="store_true", help="Skip minimum pulse measurements")
     parser.add_argument("-o", "--output", type=Path, required=True, help="New or empty destination")
     parser.add_argument(

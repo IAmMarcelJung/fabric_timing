@@ -9,7 +9,7 @@ from typing import ClassVar, TypeAlias
 from fabric_timing.configuration.settings import Corner, Project
 from fabric_timing.measurement.opensta import Sta
 
-# Corner, source clock, destination pin and output polarity uniquely identify a minimum.
+# Corner, source input, destination pin and output polarity uniquely identify a minimum.
 ArcKey: TypeAlias = tuple[str, str, str, str]
 
 
@@ -50,14 +50,18 @@ foreach src $sources {
         Returns
         -------
         dict
-            Minimum delay in ns by corner, clock, output and polarity.
+            Minimum delay in ns by corner, related input, output and polarity.
         """
         raw = sta.run("\n".join([*setup, cls.script]))
         observed: dict[ArcKey, float] = {}
         for line in raw.splitlines():
             if line.startswith("MIN "):
-                _, corner, clock, pin, edge, delay = line.split()
-                observed[corner, clock, pin, edge] = float(delay)
+                _, corner, source, pin, edge, delay = line.split()
+                key = corner, source, pin, edge
+                # Both starting edges of a non-unate arc must be annotated.
+                if key in observed and observed[key] != float(delay):
+                    raise ValueError(f"Inconsistent assigned delays on {key}")
+                observed[key] = float(delay)
         return observed
 
 
@@ -90,22 +94,24 @@ def check(project: Project, corners: Sequence[Corner], root: Path, work: Path) -
     design.write_text(f"module {top}(); {fabric.top} dut (); endmodule\n")
     lines = ["define_corners " + " ".join(corner.name for corner in corners)]
     expected: dict[ArcKey, float] = {}
+    sources = set(fabric.clocks)
     for corner in corners:
         path = root / corner.name / f"{fabric.top}_interface.lib"
         lines.append(f"read_liberty -corner {corner.name} {{{path}}}")
         with gzip.open(root / "reports" / corner.name / "model.json.gz", "rt") as fp:
             model = json.load(fp)
         for pin, attributes in model["pins"].items():
-            for clock, arc in attributes["arcs"].items():
+            for source, arc in attributes["arcs"].items():
                 for edge, minimum in arc["minimum"].items():
-                    expected[corner.name, clock, pin, edge] = minimum
+                    sources.add(source)
+                    expected[corner.name, source, pin, edge] = minimum
     lines.extend(
         [
             f"read_verilog {{{design}}}",
             f'if {{![link_design -no_black_boxes {top}]}} {{error "Link failed"}}',
             "set FABRIC_INSTANCE dut",
             f"source {{{root}/apply_corners.tcl}}",
-            "set sources {" + " ".join(fabric.clocks) + "}",
+            "set sources {" + " ".join(sorted(sources)) + "}",
         ]
     )
     observed = _ReadbackProbe.measure(Sta(project.sta, test), lines)

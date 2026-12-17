@@ -5,6 +5,7 @@ Run `(cd examples && sha256sum -c inputs.sha256)` from the repository root to ve
 | Location | Source and purpose |
 |---|---|
 | [array](array/), [rows](rows/), [selectable](selectable/) | Small structural examples. The array includes synthetic parent and row parasitics. |
+| [hierarchical](hierarchical/) | A small mapped parent with two clock buffers, one output buffer and an observer register. The script builds its hard child from the bundled rows netlist and three PVT libraries. |
 | [local](local/) | Small two-clock placement example reusing the [array register tile](array/row.v) and typical library. Both interconnect levels are ideal. |
 | [programmable](programmable/) | Two clock trees, two registers and a bypass in one mapped netlist. The example uses the common typical library. |
 | [libraries](libraries/) | Three CMOS5L standard-cell Liberty views from `ihp-sg13cmos5l/libs.ref/sg13cmos5l_stdcell/lib`, IHP Open PDK checkout `91e2a084bbc18960451532194727aef4ce533cdc`. See the [IHP license](libraries/IHP-LICENSE). |

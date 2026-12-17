@@ -1,7 +1,7 @@
 """Assemble linked gate-level inputs and reduce structural sweeps to Liberty arcs.
 
-The pin inventory is shared across the sweep. Each arc must have early and
-late data for both polarities at every measured grid point.
+The pin inventory is shared across the sweep. Every modeled transition
+must have early and late measurements at every grid point.
 """
 
 import re
@@ -12,8 +12,10 @@ from typing import ClassVar
 from fabric_timing.configuration.inputs import identifier
 from fabric_timing.configuration.settings import Fabric, Grid
 from fabric_timing.domain.interface import Matrix, Model, Pin, Polarity
+from fabric_timing.hierarchical.child_views import audit
 from fabric_timing.measurement.boundary_probe import BoundaryProbe, Sample
 from fabric_timing.measurement.context import Context
+from fabric_timing.measurement.feedthroughs import FeedthroughProbe
 from fabric_timing.measurement.opensta import unannotated
 from fabric_timing.measurement.physical_inputs import PhysicalInputs
 
@@ -72,7 +74,7 @@ class _ArcSamples:
 
 
 class Structural:
-    """Characterize rising-edge registered data pins and forwarded clocks.
+    """Characterize registered data, reset release, clocks and optional feedthroughs.
 
     The provider links one flat design per PVT. A tiled design first passes
     through the assembly step. Every clock is propagated, while a separate
@@ -81,13 +83,15 @@ class Structural:
 
     supports_tile_spefs: ClassVar[bool] = True
 
-    def measure(self, context: Context) -> Model:
+    def measure(self, context: Context, *, readback: bool = False) -> Model:
         """Measure the complete boundary of a structural design for one PVT.
 
         Parameters
         ----------
         context : Context
             Configuration, cell libraries, working directories and job count.
+        readback : bool, optional
+            Suppress the RC coverage notice for the directly connected test shell.
 
         Returns
         -------
@@ -105,7 +109,7 @@ class Structural:
         fabric = project.fabric
         physical = PhysicalInputs.resolve(fabric, corner)
         coverage = physical.coverage()
-        if coverage["coverage"] != "all_supplied":
+        if not readback and coverage["coverage"] != "all_supplied":
             print(
                 f"{corner.name}  {coverage['coverage']} interconnect coverage. "
                 "Missing SPEFs use ideal wires. See manifest.json for each level.",
@@ -115,7 +119,8 @@ class Structural:
         sta = context.sta
         link = sta.link(corner.libraries, netlist, fabric.top, spef)
         link += "set_cmd_units -time ns -capacitance pF\n"
-        raw = sta.run(link + BoundaryProbe.inventory)
+        link += context.child_constraints
+        raw = sta.run(link + BoundaryProbe.inventory + audit(corner))
         pins = self._pins(raw, fabric)
         # Validate roles against the linked design before constraining the requested inputs.
         link += sta.cases(fabric.case_analysis.items())
@@ -134,10 +139,16 @@ class Structural:
             tile_types=len(fabric.tiles),
             case_analysis=fabric.case_analysis,
         )
+        if fabric.resets:
+            model.details["resets"] = dict(fabric.resets)
         context.pulses(model, netlist, spef, fabric.top, ideal_drivers=ideal)
         commands = link + f"set period {project.period_ns}\n"
+        commands += f"set feedthroughs {int(fabric.feedthroughs)}\n"
         port_sets = {
-            "inputs": [n for n, p in pins.items() if p.direction == "input" and p.role == "data"],
+            "inputs": [
+                n for n, p in pins.items() if p.direction == "input" and p.role in ("data", "reset")
+            ],
+            "resets": [f"{pin} {edge}" for pin, edge in fabric.resets.items()],
             "outputs": [n for n, p in pins.items() if p.direction == "output" and p.role == "data"],
             "sources": list(fabric.clocks),
             "forwarded": list(fabric.forwarded),
@@ -152,7 +163,9 @@ class Structural:
                 (i, j): sample
                 for (i, j, *_), sample in zip(points, pool.map(probe.measure, points), strict=True)
             }
-        self._combine(model, result, corner.margin_ns)
+            self._combine(model, result, corner.margin_ns, fabric.resets)
+            if fabric.feedthroughs:
+                FeedthroughProbe(probe).apply(model, pool)
         return model
 
     @staticmethod
@@ -175,6 +188,7 @@ class Structural:
             **dict.fromkeys(fabric.clocks, "clock"),
             **dict.fromkeys(fabric.static, "static"),
             **dict.fromkeys(fabric.forwarded, "forwarded"),
+            **dict.fromkeys(fabric.resets, "reset"),
         }
         pins = {}
         for name, direction, cap in re.findall(r"^PORT (\S+) (\S+) (\S+)$", raw, re.MULTILINE):
@@ -187,12 +201,19 @@ class Structural:
             raise ValueError(f"Missing declared pins: {set(roles) - set(pins)}")
         if any(pins[k].direction != "input" for k in (*fabric.case_analysis, *fabric.clocks)):
             raise ValueError("Clock and case analysis require input pins")
+        if any(pins[k].direction != "input" for k in fabric.resets):
+            raise ValueError("Asynchronous reset checks require input pins")
         if any(pins[k].direction != "output" for k in fabric.forwarded):
             raise ValueError("Clock forwarding requires an output pin")
         return pins
 
     @staticmethod
-    def _combine(model: Model, samples: dict[tuple[int, int], Sample], margin: float) -> None:
+    def _combine(
+        model: Model,
+        samples: dict[tuple[int, int], Sample],
+        margin: float,
+        resets: dict[str, str],
+    ) -> None:
         """Populate the model in Liberty axis order using a stable set of paths.
 
         Parameters
@@ -203,11 +224,13 @@ class Structural:
             One set of measured paths per clock and data/load grid index.
         margin : float
             Data allowance in ns. Forwarded clocks retain the measured timing.
+        resets : dict
+            Deasserting input transition for each asynchronous reset pin.
 
         Raises
         ------
         ValueError
-            If any grid point loses an arc or either edge lacks a min or max path.
+            If a grid point loses an arc or an active edge lacks a min or max path.
         """
         reference = samples[0, 0]
         if any(point.keys() != reference.keys() for point in samples.values()):
@@ -216,8 +239,11 @@ class Structural:
         for pin, clock in sorted({key[:2] for key in reference}):
             capture = model.pins[pin].direction == "input"
             guard = 0.0 if model.pins[pin].role == "forwarded" else margin
-            for edge in Polarity.names:
+            edges = (resets[pin],) if pin in resets else Polarity.names
+            for edge in edges:
                 if not all((pin, clock, edge, mode) in reference for mode in ("min", "max")):
+                    if pin in resets:
+                        raise ValueError(f"Incomplete recovery/removal on {pin} for {clock}")
                     raise ValueError(f"Incomplete rise/fall paths on {pin} for {clock}")
 
                 arc = _ArcSamples(grid, samples, pin, clock, edge, capture)

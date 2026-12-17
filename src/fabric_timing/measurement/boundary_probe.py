@@ -48,7 +48,7 @@ foreach port [get_ports *] {
 
     # Constrain data to an independent reference so no search picks up an
     # unrelated internal launch clock. The reference has zero source latency.
-    sweep: ClassVar[str] = r"""
+    stimulus: ClassVar[str] = r"""
 create_clock -name reference -period $period
 set n 0
 foreach name $sources {
@@ -66,24 +66,58 @@ if {[llength $outputs]} {set_output_delay 0 -clock reference [get_ports $outputs
 if {[llength $outputs] || [llength $forwarded]} {
     set_load $load [get_ports [concat $outputs $forwarded]]
 }
-if {[llength $inputs] && [llength $outputs]} {
+"""
+
+    sweep: ClassVar[str] = r"""
+if {!$feedthroughs && [llength $inputs] && [llength $outputs]} {
     set feed [find_timing_paths -from [get_ports $inputs] -to [get_ports $outputs] -path_delay max]
-    if {[llength $feed]} {error "Combinational I/O feedthrough requires a separate model"}
+    if {[llength $feed]} {error "Combinational I/O feedthrough requires enabling feedthroughs"}
 }
 set n 0
 foreach clock $sources {
     set root [get_clocks c$n]
     foreach name $inputs {
+        set reset [dict exists $resets $name]
         foreach edge {rise fall} {
             foreach mode {min max} {
                 set paths [find_timing_paths -$edge\_from [get_ports $name] -to $root -path_delay $mode]
                 if {![llength $paths]} {continue}
+                # Async and ordinary checks are different OpenSTA path groups.
+                # A mixed-use port can return a worst path in each group.
+                foreach candidate $paths {
+                    set role [$candidate check_role]
+                    if {$reset} {
+                        set expected [expr {$mode eq "max" ? "recovery" : "removal"}]
+                        if {$role ne $expected} {
+                            error "Reset $name has $role on $clock, expected $expected"
+                        }
+                        if {$edge ne [dict get $resets $name]} {
+                            error "Reset $name deasserts on $edge for $clock"
+                        }
+                        if {[[$candidate target_clk_edge] transition] ne "^"} {
+                            error "Falling-edge reset check on $name for $clock"
+                        }
+                    } elseif {$role in {recovery removal}} {
+                        error "Declare $name as an asynchronous reset with $edge deassertion"
+                    }
+                }
                 set path [lindex $paths 0]
                 set value [expr {($mode eq "max" ? $period : 0) - [get_property $path slack]}]
                 puts "TIMING $name $clock $edge $mode $value 0"
             }
         }
     }
+    incr n
+}
+# The port slew at an output with both registered and combinational paths
+# includes every source. Use the zero-slew reference on unrelated inputs
+# so each load column can measure the clock contribution independently.
+if {$feedthroughs && [llength $inputs]} {
+    set_input_transition 0 [get_ports $inputs]
+}
+set n 0
+foreach clock $sources {
+    set root [get_clocks c$n]
     foreach name $outputs {
         set port [get_ports $name]
         foreach edge {rise fall} {
@@ -109,6 +143,27 @@ foreach name $forwarded {
 }
 """
 
+    def setup(self, clock: float, data: float, load: float) -> str:
+        """Build one fresh linked timing session with consistent I/O conditions.
+
+        Parameters
+        ----------
+        clock, data : float
+            Input transitions in ns.
+        load : float
+            External output capacitance in pF.
+
+        Returns
+        -------
+        str
+            Tcl shared by the independent registered and combinational sweeps.
+        """
+        return (
+            self.commands
+            + f"set clock_slew {clock}\nset data_slew {data}\nset load {load}\n"
+            + self.stimulus
+        )
+
     def measure(self, point: GridPoint) -> Sample:
         """Run one independent measurement for the thread pool.
 
@@ -124,15 +179,13 @@ foreach name $forwarded {
         """
         i, j, clock, data, load = point
         project = self.context.project
-        commands = (
-            self.commands
-            + f"set clock_slew {clock}\nset data_slew {data}\nset load {load}\n"
-            + self.sweep
-        )
+        commands = self.setup(clock, data, load) + self.sweep
         # Topology is shared by the grid. Force clock propagation before
         # tracing the start edge even for a design without active data paths.
         if i == j == 0:
-            commands += "report_clock_latency\n" + ClockChecks.commands(project.fabric.forwarded)
+            commands += "report_clock_latency\n" + ClockChecks.commands(
+                project.fabric.forwarded, macros=tuple(self.context.corner.macros)
+            )
         sample = self.context.sta.run(commands)
         return self._parse(sample, project.fabric, project.period_ns)
 
@@ -176,8 +229,8 @@ foreach name $forwarded {
             if not match or match[4] != pin or match[3] != ("^" if edge == "rise" else "v"):
                 raise ValueError(f"Missing positive-unate forwarded clock at {pin}")
             clock = fabric.forwarded[pin]
-            if f"^ {clock} (in)" not in block and f"v {clock} (in)" not in block:
-                raise ValueError(f"Forwarded clock {pin} has the wrong source")
+            if f"{match[3]} {clock} (in)" not in block:
+                raise ValueError(f"Forwarded clock {pin} has the wrong source or edge")
             delay = float(match[2]) - (period / 2 if edge == "fall" else 0)
             result[pin, clock, edge, mode] = delay, float(match[1])
         return result

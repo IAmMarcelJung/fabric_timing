@@ -88,12 +88,13 @@ lengthening, giving 0.189651 ns before rounding the components.
 Use `--clock-tree`, `clock_tree=True` in a Python `Project` or
 `"clock_tree": true` in JSON to emit `min_clock_tree_path` and
 `max_clock_tree_path` groups.
-The option defaults to off. It works independently of the `pulse` switch.
+The option defaults to on for [parents with hard macros](hierarchical.md)
+and off otherwise. It works independently of the `pulse` switch.
 When both are on, they share the same OpenSTA sweep. Each named clock gets
 its own runs and its own `reports/<corner>/tree_<clock>.csv`.
 
 At each slew, take the earliest early insertion and the latest late insertion
-over all FF clock pins driven by that source. Compute those extremes
+over all FF clock pins and hard macro sinks driven by that source. Compute those extremes
 independently for rising and falling transitions. The CSV names each limiting
 sink. The Liberty groups use `cell_rise` and `cell_fall` tables indexed by input
 transition. Only non-inverting clock paths are supported here because

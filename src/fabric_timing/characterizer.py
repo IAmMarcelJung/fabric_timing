@@ -16,6 +16,8 @@ from fabric_timing.export.artifacts import save_manifest, save_measurement
 from fabric_timing.export.liberty import Writer
 from fabric_timing.export.readback import check
 from fabric_timing.export.sdc import loader
+from fabric_timing.hierarchical.boundary_readback import verify_parent
+from fabric_timing.hierarchical.parent_provider import Hierarchical
 from fabric_timing.measurement.context import Context, Provider
 from fabric_timing.measurement.structural import Structural
 from fabric_timing.programmable.mapped_routes import ProgrammableProvider
@@ -55,6 +57,10 @@ class Characterizer:
             if provider is not None:
                 raise ValueError("Choose either sampling or an external provider")
             provider = ProgrammableProvider(project.sampling)
+        if project.corners[0].macros:
+            if provider is not None and not isinstance(provider, Hierarchical):
+                raise ValueError("Child macro views require the hierarchical provider")
+            provider = provider or Hierarchical()
         if provider is None:
             if project.fabric.source is not None:
                 raise ValueError("An external source requires an explicit provider")
@@ -154,13 +160,25 @@ class Characterizer:
                 model = self.measure(corner, work / corner.name, reports)
                 # Compare connectivity only. Electrical values vary with PVT.
                 connectivity = {
-                    name: (pin.direction, pin.role, tuple(sorted(pin.arcs)))
+                    name: (
+                        pin.direction,
+                        pin.role,
+                        tuple(
+                            (source, arc.sense, tuple(sorted(arc.tables)))
+                            for source, arc in sorted(pin.arcs.items())
+                        ),
+                    )
                     for name, pin in model.pins.items()
                 }
                 if reference is not None and reference != connectivity:
                     raise ValueError("Pin roles or clock connectivity differ between views")
                 reference = connectivity
                 records[corner.name] = Writer(self.project, corner, model).write(root)
+                if corner.macros:
+                    print(f"{corner.name}  verifying reloaded parent interface", flush=True)
+                    verify_parent(
+                        self.project, corner, model, root, work / corner.name / "reload", self.jobs
+                    )
 
             (root / "apply_corners.tcl").write_text(loader(self.project))
             check(self.project, selected, root, work)

@@ -32,7 +32,7 @@ def crossing(rows: Matrix, loads: tuple[float, ...], target: float) -> float:
     Parameters
     ----------
     rows : list of list of float
-        Output slews in ns with one row per clock slew, polarity and arc.
+        Output slews in ns with one row per source slew, polarity and arc.
     loads : tuple of float
         Increasing load samples in pF, starting at zero.
     target : float
@@ -61,21 +61,25 @@ def crossing(rows: Matrix, loads: tuple[float, ...], target: float) -> float:
 
 @dataclass
 class Arc:
-    """Group both polarities of one pin's timing relative to one clock.
+    """Group a pin's measured polarities relative to one input.
 
     Attributes
     ----------
     clock : str
-        Related clock pin name.
+        Related clock or combinational data pin name.
     tables : dict
-        Rise and fall tables keyed by measurement type within each edge.
+        Tables keyed by measurement type within each edge. Asynchronous
+        resets have checks only on the deasserting transition.
     minimum : dict of str to float
         Scalar early output delays for the minimum-delay SDC, in ns.
+    sense : str or None
+        Liberty timing sense for a data feedthrough, otherwise None.
     """
 
     clock: str
     tables: dict[str, dict[str, Matrix]] = field(default_factory=dict)
     minimum: dict[str, float] = field(default_factory=dict)
+    sense: str | None = None
 
 
 @dataclass
@@ -87,11 +91,11 @@ class Pin:
     direction : str
         Input or output.
     role : str
-        One of data, static, clock or forwarded.
+        One of data, feedthrough, reset, static, clock or forwarded.
     capacitance : float or None
         Input capacitance in pF.
     arcs : dict of str to Arc
-        Timing measurements keyed by related clock pin.
+        Timing measurements keyed by related input pin.
     pulse : tuple of lists or None
         Minimum high and low pulse widths versus clock slew, in ns.
     limit : float or None
@@ -107,6 +111,21 @@ class Pin:
     pulse: PulseWidths | None = None
     limit: float | None = None
     tree: ClockTree | None = None
+
+    @property
+    def metrics(self) -> tuple[str, str]:
+        """Identify the measured quantities on each active transition.
+
+        Returns
+        -------
+        tuple of str
+            Input check types or the output delay and transition names.
+        """
+        if self.direction == "output":
+            return "late", "slew"
+        if self.role == "reset":
+            return "recovery", "removal"
+        return "setup", "hold"
 
 
 @dataclass
@@ -142,22 +161,25 @@ class Model:
         first: Matrix,
         second: Matrix,
         early: float | None = None,
+        sense: str | None = None,
     ) -> None:
         """Record one polarity of an input check or output delay.
 
         Parameters
         ----------
         pin : str
-            Data or forwarded clock pin.
+            Data, asynchronous reset or forwarded clock pin.
         clock : str
-            Related input clock.
+            Related clock or data input.
         edge : str
             Rise or fall at the interface pin.
         first, second : list of list of float
-            Input setup and hold tables use data slew by clock slew.
-            Output delay and transition tables use clock slew by load.
+            Setup and hold or recovery and removal use input slew by clock slew.
+            Output delay and transition tables use source slew by load.
         early : float or None, optional
             Minimum output delay in ns, required for outputs only.
+        sense : str or None, optional
+            Timing sense for combinational data paths only.
 
         Raises
         ------
@@ -165,16 +187,17 @@ class Model:
             If the polarity is already present or an output lacks a minimum.
         """
         target = self.pins[pin]
-        arc = target.arcs.setdefault(clock, Arc(clock))
+        arc = target.arcs.setdefault(clock, Arc(clock, sense=sense))
+        if arc.sense != sense:
+            raise ValueError(f"Inconsistent timing sense from {clock} to {pin}")
         if edge in arc.tables:
             raise ValueError(f"Duplicate arc {clock} to {pin}, {edge}")
-        if target.direction == "input":
-            arc.tables[edge] = dict(setup=first, hold=second)
-        else:
+        if target.direction == "output":
             if early is None:
                 raise ValueError(f"Missing minimum delay on {pin}, {edge}")
-            arc.tables[edge] = dict(late=first, slew=second)
             arc.minimum[edge] = float(early)
+        first_name, second_name = target.metrics
+        arc.tables[edge] = {first_name: first, second_name: second}
 
     def validate(self, clocks: Collection[str], limit_ns: float) -> None:
         """Check model consistency and compute each output's load limit in place.
@@ -194,20 +217,26 @@ class Model:
         sources = {name for name, pin in self.pins.items() if pin.role == "clock"}
         if not self.pins or sources != set(clocks):
             raise ValueError("Inconsistent clock inventory")
+        feeds = {
+            arc.clock
+            for pin in self.pins.values()
+            for arc in pin.arcs.values()
+            if arc.sense is not None
+        }
         for name, pin in self.pins.items():
-            self._validate_pin(name, pin, sources)
+            self._validate_pin(name, pin, sources, feeds)
             if pin.role in ("static", "clock"):
                 continue
             slews: Matrix = []
             for arc in pin.arcs.values():
-                slews.extend(self._validate_arc(name, arc, pin.direction == "output"))
+                slews.extend(self._validate_arc(name, arc, pin))
             if pin.direction == "output":
                 pin.limit = crossing(slews, self.grid.loads, limit_ns)
                 if pin.limit <= 0:
                     raise ValueError(f"{name} exceeds {limit_ns} ns at zero load")
 
-    def _validate_pin(self, name: str, pin: Pin, sources: set[str]) -> None:
-        """Check pin properties and allowed clock connectivity.
+    def _validate_pin(self, name: str, pin: Pin, sources: set[str], feeds: set[str]) -> None:
+        """Check pin properties and allowed clock and data connectivity.
 
         Parameters
         ----------
@@ -217,6 +246,8 @@ class Model:
             Electrical properties and timing relationships.
         sources : set of str
             All legal related clocks.
+        feeds : set of str
+            Inputs driving at least one combinational output.
         """
         identifier(name, bus=True)
         output = pin.direction == "output"
@@ -225,6 +256,8 @@ class Model:
             "forwarded",
             "clock",
             "data",
+            "feedthrough",
+            "reset",
         ):
             raise ValueError(f"Unknown direction or role on {name}")
         cap = pin.capacitance
@@ -245,33 +278,62 @@ class Model:
             if pin.arcs or (pin.role == "clock" and output):
                 raise ValueError(f"Invalid role for {name}")
             return
+        if pin.role == "feedthrough":
+            if output or pin.arcs or name not in feeds:
+                raise ValueError(f"Invalid feedthrough input {name}")
+            return
         invalid_forwarding = pin.role == "forwarded" and (not output or len(pin.arcs) != 1)
-        if not pin.arcs or not pin.arcs.keys() <= sources or invalid_forwarding:
+        if not pin.arcs or invalid_forwarding:
             raise ValueError(f"Missing or invalid timing arcs for {name}")
+        for source, arc in pin.arcs.items():
+            if source != arc.clock or (arc.sense is None and source not in sources):
+                raise ValueError(f"Missing or invalid timing arcs for {name}")
+            if arc.sense is not None:
+                driver = self.pins.get(source)
+                if (
+                    not output
+                    or pin.role != "data"
+                    or driver is None
+                    or driver.direction != "input"
+                    or driver.role not in ("data", "feedthrough")
+                    or arc.sense not in ("positive_unate", "negative_unate", "non_unate")
+                ):
+                    raise ValueError(f"Invalid combinational arc from {source} to {name}")
+        if pin.role == "reset":
+            # One physical pin must release reset on the same transition
+            # for all related clocks, even if the internal paths invert.
+            edges = {edge for arc in pin.arcs.values() for edge in arc.tables}
+            if output or len(edges) != 1 or not edges.issubset(Polarity.names):
+                raise ValueError(f"Expected one reset deassertion edge at {name}")
 
-    def _validate_arc(self, name: str, arc: Arc, output: bool) -> Matrix:
-        """Verify both polarities and collect output slew rows for load limiting.
+    def _validate_arc(self, name: str, arc: Arc, pin: Pin) -> Matrix:
+        """Verify active polarities and collect output slew rows for load limiting.
 
         Parameters
         ----------
         name : str
             Interface pin being checked.
         arc : Arc
-            Measurements relative to one source clock.
-        output : bool
-            Select delay and transition tables for an output.
+            Measurements relative to one source input.
+        pin : Pin
+            Pin role, direction and expected measurement types.
 
         Returns
         -------
         list of list of float
             Output transition rows for both polarities, empty for an input.
         """
-        if set(arc.tables) != set(Polarity.names):
+        output = pin.direction == "output"
+        if pin.role == "reset":
+            if len(arc.tables) != 1 or arc.minimum:
+                raise ValueError(f"Invalid reset check at {name}")
+        elif set(arc.tables) != set(Polarity.names):
             raise ValueError(f"Missing polarity at {name}")
-        rows, columns = (
-            (self.grid.clock, self.grid.loads) if output else (self.grid.data, self.grid.clock)
-        )
-        expected = {"late", "slew"} if output else {"setup", "hold"}
+        rows, columns = self.grid.data, self.grid.clock
+        if output:
+            rows = self.grid.data if arc.sense else self.grid.clock
+            columns = self.grid.loads
+        expected = set(pin.metrics)
         slews: Matrix = []
         for edge, tables in arc.tables.items():
             if tables.keys() != expected:

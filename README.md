@@ -12,6 +12,7 @@ Generate a Liberty file and companion SDC for each process corner of a registere
 | Run every test | Also put Verilator 5 or newer, `make` and `g++` on `PATH` for the configuration simulation. |
 | Characterize your own fabric | Supply mapped gate-level Verilog, the top name, clock inputs and matching Liberty libraries in ns and pF for each corner. For a hierarchical top, include the [mapped tile netlists](docs/tiles.md). |
 | Sample programmable paths | Identify the rising-edge register cell, its data, output and clock pins, and any control ties. The tool discovers endpoints and selects routes. |
+| Characterize a [parent with hard macros](docs/hierarchical.md) | Supply the mapped parent and one child Liberty and optional trusted minimum-delay SDC per instance and corner. |
 | Include wire delays | Supply matching top and/or tile SPEFs. Omitted levels use ideal wires with receiver loads. |
 
 ## How the model is generated
@@ -19,6 +20,8 @@ Generate a Liberty file and companion SDC for each process corner of a registere
 1. The tool assembles the mapped design and any supplied parasitics. It traces each register to its clock input and measures clock arrival and slew with OpenSTA.
 2. The default structural flow measures active registered paths. In sampling mode, the tool measures direct register wires separately and isolates selected programmable paths. An independent search also checks unsampled mux choices for hold and early output timing.
 3. For each corner, the tool sweeps clock slew, data slew and output load. It writes the Liberty and SDC, links the views in OpenSTA and verifies the minimum delay assignments.
+
+For a [hierarchical release](docs/hierarchical.md), the tool applies each child's SDC after every link, includes the child's internal clock insertion and measures the parent at its external pins. It then repeats the sweeps on the newly exported parent and checks the results before publishing.
 
 Sampled setup and maximum output delays cover the selected routes. Check [route coverage](docs/programmable.md#inspect-coverage-before-use) against the placed design. Combinational bypass paths are excluded from sampled timing.
 
@@ -75,6 +78,7 @@ Missing optional RC means **ideal wires**, retaining cell delays and receiver lo
 
 ~~~bash
 uv run fabric-timing examples/rows/rows_project.json -o out/rows
+uv run python -m examples.hierarchical.build_parent -o out/system
 uv run fabric-timing examples/programmable/programmable_project.json -o out/programmable
 uv run fabric-timing examples/local/local_project.json -o out/local
 uv run fabric-timing examples/selectable/selectable_project.json --mode buffered_clock -o out/my-clock
@@ -87,6 +91,7 @@ Omitting `-c` selects every JSON corner. Each point starts a fresh process. `-j`
 |---|---|---|
 | [array](examples/array/array_project.json) | Three identical registered tiles with synthetic parent and tile RC | Automatic bus assembly and capacitive loads |
 | [rows](examples/rows/rows_project.json) | Two independent clock roots, a forwarded clock, an inverted input data path and a static reset | Per-clock arcs and internal clock latency tables in three PVT views |
+| [hierarchical](examples/hierarchical/build_parent.py) | The rows macro inside a parent with clock buffers and a register on its forwarded clock | Child and parent Liberty/SDC pairs, clock contributions and full-grid readback for all three corners |
 | [selectable](examples/selectable/selectable_project.json) | Independent clock and data muxes on one register | Setup, hold and clock insertion as the selected paths change |
 | [programmable](examples/programmable/programmable_project.json) | Two register clocks and a possible combinational bypass | Automatic endpoint selection, separate clock arcs and excluded outputs |
 | [local](examples/local/local_project.json) | Three register tiles sharing two clocks | [Limit placement](docs/programmable.md#limit-placement-explicitly), inspect dropped data relationships and keep both clock trees |
@@ -132,18 +137,21 @@ Use one of the JSON examples as a starting point. Supply physical quantities in 
 | `fabric.spef` | Optional parent or flat extraction. Without RC the corresponding wires are ideal. |
 | `fabric.clocks` | Clock input names. Actual paths determine which clock relates to each data pin. |
 | `fabric.forwarded` | Map of positive-unate forwarded outputs to input clock names |
+| `fabric.resets` | Map asynchronous inputs to their release edge, `rise` or `fall`, for recovery and removal checks |
+| `fabric.feedthroughs` | Enable active combinational data paths across ports in a structural design. Defaults to false. |
 | `fabric.static` | Explicit untimed pins. List bus bits separately. Loads are retained. |
 | `fabric.case_analysis` | Fixed levels on declared static inputs. Supply integers 0 or 1. |
 | `modes.<name>` | Named map of additional static levels. Select one name through `--mode` or `Project.load(path, mode=...)`. |
 | `fabric.area`, `fabric.power` | Optional area in µm² and a two-element list of supply and ground names |
 | `corners.<name>.libraries` | Ordered Liberty paths at this PVT. Optional `aliases` map names in the STA flow. |
+| [`corners.<name>.macros`](docs/hierarchical.md) | Child instance paths mapped to `liberty`, optional `sdc`, `cell` and `view`. Generation executes the supplied Tcl scripts. Use trusted inputs only. |
 | `corners.<name>.spef`, `tile_spefs` | Override parent RC or a map of per-type SPEF paths for a particular view |
 | `corners.<name>.margin_ns` | Explicit data allowance. Defaults to zero. Added to setup, hold and late delay, subtracted from early delay. |
 | `grid.clock`, `grid.data`, `grid.loads` | Independent increasing axes starting at zero, with at least two points each |
 | [`sampling`](docs/programmable.md) | Optional first-register route sampling. Specify the register type, pin roles, control ties and target path count. `sampling.endpoints` chooses late samples. `sampling.coverage` defaults to all reachable registers. |
 | `period_ns`, `max_transition_ns` | Reference period for timing queries and the electrical target for every pin |
 | `pulse` | Defaults to true. Characterizes high and low checks per input clock. Requires local pulse constraints. |
-| `clock_tree` | Defaults to false. Use `--clock-tree` with JSON or a direct netlist to emit per-input insertion tables and a post-CTS report. |
+| `clock_tree` | Defaults to true for projects with child macros and false otherwise. Use `--clock-tree` to enable per-input insertion tables and a post-CTS report. |
 
 For a different physical methodology, implement `Provider.measure(context) -> Model`. The provider owns input preparation and sampling. The core validates the model, computes output load limits, writes both views and checks the linked SDC. Pass the object to `Characterizer(project, provider)`. For CLI use, explicitly select a trusted Python package directory with `--adapter`. Its `__init__.py` must export a no-argument `Provider`. `fabric.source` holds application-specific named file or directory paths. Loading JSON alone never imports an adapter.
 
@@ -152,7 +160,7 @@ Use absolute imports from the package root in an adapter. For example, the OWAS 
 ## Interpretation and limits
 
 - The standard flow handles rising-edge registered data and non-inverting forwarded clock outputs. It supports a flat netlist or [one structural level of routed tiles](docs/tiles.md), including repeated tile types and packed buses. Synthesize RTL before use. Constrain mux modes and static controls, or use a configured netlist. This flow does not infer a bitstream from the fabric.
-- In the default structural flow, active input arcs come from separate rising and falling start transitions to a capture domain. Output arcs use launch domain and output polarity. Unresolved data pins, active combinational input-to-output paths, falling-edge FFs and missing polarities fail generation. Inouts, transparent latch paths, generated clock relationships, async recovery/removal and unconfigured cyclic logic require a dedicated model. Keep asynchronous controls out of the data model.
+- In the default structural flow, active input arcs come from separate rising and falling start transitions to a capture domain. Output arcs use launch domain and output polarity. Declare [reset releases and active data feedthroughs](docs/hierarchical.md#pin-roles) explicitly. Unresolved data pins, undeclared bypasses, falling-edge FFs and missing polarities fail generation. Inouts, transparent latch paths, generated clock relationships and unconfigured cyclic logic require a dedicated model.
 - Boundaries assume independent data inputs and output loads. Each OpenSTA point pairs a data slew with an output load. Use dedicated buffers for forwarded outputs. If the external load affects internal capture clocks or other data paths, a two-dimensional boundary table can miss that dependence.
 - Setup and hold tables are indexed by data slew then clock slew. Output tables are indexed by clock slew then load. Each SDC minimum is the earliest sampled value across both axes for that arc and polarity. A single scalar can be pessimistic at larger loads. Keep post-CTS clocks propagated. No global derates or clock uncertainty are added.
 - Per-output capacitance is the first interpolated crossing of the requested slew target over all rows, arcs and edges, capped by the largest characterized load. A zero-load violation is an error. Recharacterize near an important crossing for finer resolution. A 1.2 ns table can interpolate 0.886 ns while the 0.8 ns design limit still flags it.

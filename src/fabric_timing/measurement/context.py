@@ -7,6 +7,8 @@ from typing import Protocol, runtime_checkable
 
 from fabric_timing.configuration.settings import Corner, Project
 from fabric_timing.domain.interface import Model
+from fabric_timing.hierarchical.child_views import constraints
+from fabric_timing.measurement.child_clocks import ChildClocks
 from fabric_timing.measurement.clock_pulse import PulseAnalyzer
 from fabric_timing.measurement.opensta import Sta
 
@@ -46,6 +48,17 @@ class Context:
         """
         return Sta(self.project.sta, self.work)
 
+    @property
+    def child_constraints(self) -> str:
+        """Bind each child timing view to its linked instance.
+
+        Returns
+        -------
+        str
+            Tcl to apply after every fresh link, empty for flat designs.
+        """
+        return constraints(self.corner)
+
     def pulses(
         self,
         model: Model,
@@ -73,6 +86,9 @@ class Context:
         if not (self.project.pulse or self.project.clock_tree):
             return
         self.reports.mkdir(exist_ok=True, parents=True)
+        macros = self.corner.macros
+        children = ChildClocks.read(macros) if macros else None
+        constraints_tcl = self.child_constraints
         for i, clock in enumerate(self.project.fabric.clocks):
             work = self.work / f"pulse_{i}"
             analyzer = PulseAnalyzer(
@@ -84,18 +100,22 @@ class Context:
                 clock,
                 work,
                 tuple(self.project.fabric.case_analysis.items()),
+                children=children,
+                child_constraints=constraints_tcl,
             )
             pin = model.pins[clock]
             pin.pulse, pin.tree = analyzer.characterize(
                 self.project.grid.clock,
                 pulse=self.project.pulse,
-                tree=self.project.clock_tree,
+                tree=bool(self.project.clock_tree),
                 ideal_drivers=ideal_drivers,
             )
             if pin.pulse is not None:
                 shutil.copyfile(work / "witnesses.csv", self.reports / f"pulse_{clock}.csv")
             if pin.tree is not None:
                 shutil.copyfile(work / "insertions.csv", self.reports / f"tree_{clock}.csv")
+            if children and (work / "children.csv").is_file():
+                shutil.copyfile(work / "children.csv", self.reports / f"child_clocks_{clock}.csv")
 
 
 @runtime_checkable

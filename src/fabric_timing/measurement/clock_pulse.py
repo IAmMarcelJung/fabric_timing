@@ -1,7 +1,8 @@
 """Measure clock insertion delays and pulse widths at a fabric input.
 
-Each sweep propagates a reference clock to register pins. Pairing the local
-edges preserves the clock distortion each flip-flop actually sees.
+Each sweep propagates a reference clock to registers and hard macro inputs.
+Pulse checks use the local distortion at each pin. Only clock insertion
+includes the additional latency behind a child's clock input.
 """
 
 import csv
@@ -9,92 +10,18 @@ import math
 import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import ClassVar, TypeAlias
+from typing import TypeAlias
 
 from fabric_timing.configuration.inputs import file, identifier
+from fabric_timing.measurement.child_clocks import ChildClocks
+from fabric_timing.measurement.clock_checks import ClockChecks
+from fabric_timing.measurement.clock_probe import _ClockProbe
 from fabric_timing.measurement.clock_tree import _Edge, _insertions, _Sinks
 from fabric_timing.measurement.opensta import Sta, unannotated
 
 _Pulse: TypeAlias = tuple[list[float], list[float]]
 _Tree: TypeAlias = dict[str, dict[str, list[float]]]
 _Row: TypeAlias = dict[str, str | float | int]
-
-
-class _ClockProbe:
-    """Pair the clock measurement program with the matching OpenSTA report pattern."""
-
-    # Remove actual source edge arrival, including the 10 ns half-period
-    # for the falling edge. OpenSTA's graph API returns seconds.
-    script: ClassVar[str] = r"""
-set_cmd_units -time ns
-set source [get_ports $port]
-if {[llength $source] != 1} {error "Expected one clock port $port"}
-create_clock -name probe -period 20 $source
-set_input_transition $slew $source
-set_propagated_clock [get_clocks probe]
-report_clock_latency -digits 9
-set nodes [dict create]
-
-proc insertion {vertex mode edge} {
-    set it [$vertex path_iterator $edge $mode]
-    if {![$it has_next]} {error "Unreachable $mode $edge clock edge"}
-    set path [$it next]
-    set start [$path start_path]
-    if {[$it has_next] || [get_full_name [$start pin]] ne $::port} {
-        error "Expected a unique propagated path from $::port"
-    }
-    foreach pin [$path pins] {dict set ::nodes [get_full_name $pin] 1}
-    set data [list [$start edge] [expr {([$path arrival] - [$start arrival]) * 1e9}]]
-    $it finish
-    return $data
-}
-
-set pins [all_registers -clock probe -clock_pins -edge_triggered]
-if {![llength $pins]} {error "No edge-triggered registers on $port"}
-puts "COUNT [llength $pins]"
-foreach pin $pins {
-    set name [get_full_name $pin]
-    set vertex [lindex [$pin vertices] 0]
-    set fields [list FF $name]
-    # Use the same evaluated clock-pin check as report_check_types. The
-    # opening edge identifies the pulse polarity. No Liberty re-interpolation.
-    if {$check_width} {
-        set widths [dict create]
-        foreach edge [get_timing_edges -from $pin -to $pin] {
-            if {[$edge role] ne "width"} {continue}
-            foreach arc [$edge timing_arcs] {
-                set rf [$arc from_edge_name]
-                if {[$edge cond] ne "" || [dict exists $widths $rf]} {
-                    error "Ambiguous pulse check at $name"
-                }
-                set pair [$edge arc_delays $arc]
-                if {[llength $pair] != 2} {error "Expected one PVT per run"}
-                dict set widths $rf [expr {[lindex $pair 1] * 1e9}]
-            }
-        }
-    } else {
-        set widths [dict create rise - fall -]
-    }
-    foreach rf {rise fall} {
-        if {![dict exists $widths $rf]} {error "Missing $rf pulse check at $name"}
-        lappend fields [dict get $widths $rf] [expr {[$vertex slew $rf max] * 1e9}]
-        foreach mode {min max} {
-            lappend fields {*}[insertion $vertex $mode $rf]
-        }
-    }
-    puts [join $fields "\t"]
-}
-foreach node [dict keys $nodes] {puts "NODE $node"}
-if {$check_width} {
-    set count [llength [all_registers -clock probe -clock_pins]]
-    report_check_types -min_pulse_width -max_count [expr {2 * $count}] -digits 9 -no_line_splits
-}
-puts PULSE_DONE
-"""
-
-    check: ClassVar[re.Pattern[str]] = re.compile(
-        r"^(.+?) \((high|low)\)\s+(\S+)\s+(\S+)\s+(\S+)\s+\((?:MET|VIOLATED)\)$", re.MULTILINE
-    )
 
 
 @dataclass(frozen=True)
@@ -108,6 +35,7 @@ class _Witness:
     pin : str
         Limiting sink. Its numeric fields retain insertions, slews, local limit,
         signed distortion and both computed and native requirements in ns.
+        Native requirements can be absent at pins that also forward a clock.
     """
 
     source: str
@@ -122,7 +50,7 @@ class _Witness:
     local_limit_ns: float
     distortion_ns: float
     required_ns: float
-    native_ns: float
+    native_ns: float | None
 
 
 def _sinks(report: str) -> _Sinks:
@@ -178,6 +106,10 @@ def _analyze(report: str, sinks: _Sinks | None = None) -> tuple[int, dict[str, _
         (name, level): (float(limit), float(width), float(slack))
         for name, level, limit, width, slack in _ClockProbe.check.findall(report)
     }
+    # OpenSTA skips width reports on pins that also forward a clock.
+    # Their evaluated Liberty width arcs remain mandatory and contribute to
+    # the parent using only the actual network distortion to the child input.
+    through = set(re.findall(r"^FORWARDING (\S+)$", report, re.MULTILINE))
     worst: dict[str, _Witness] = {}
     for pin, (rise, fall) in sinks.items():
         # With one clock tree, native opposite-edge CRPR removes the smaller
@@ -189,7 +121,11 @@ def _analyze(report: str, sinks: _Sinks | None = None) -> tuple[int, dict[str, _
             required = opening.limit + delta
             check = native.get((pin, level))
             expected = (opening.limit, 10.0 - delta, 10.0 - required)
-            if check is None or not all(abs(a - b) <= 0.00001 for a, b in zip(check, expected)):
+            if check is None:
+                other = "low" if level == "high" else "high"
+                if pin not in through or (pin, other) in native:
+                    raise ValueError(f"Missing native {level} check at {pin}")
+            elif not all(abs(a - b) <= 0.00001 for a, b in zip(check, expected)):
                 raise ValueError(f"Native {level} check disagrees at {pin}: {check}")
             previous = worst.get(opening.source)
             if previous is None or (required, pin) > (previous.required_ns, previous.pin):
@@ -206,7 +142,7 @@ def _analyze(report: str, sinks: _Sinks | None = None) -> tuple[int, dict[str, _
                     opening.limit,
                     delta,
                     required,
-                    10.0 - check[2],
+                    10.0 - check[2] if check is not None else None,
                 )
     return len(sinks), worst
 
@@ -229,7 +165,7 @@ def _csv(path: Path, rows: list[_Row]) -> None:
 
 @dataclass(frozen=True)
 class PulseAnalyzer:
-    """Characterize one clock at one PVT across its connected flip-flops.
+    """Characterize one clock at one PVT across all active clock sinks.
 
     Parameters
     ----------
@@ -247,6 +183,10 @@ class PulseAnalyzer:
         Working directory for this clock and corner.
     cases : tuple of (str, int), optional
         Static input assignments to apply before propagation.
+    children : ChildClocks or None, optional
+        Child clock sinks and the timing tables of their internal paths.
+    child_constraints : str, optional
+        Per-instance constraint commands to apply on every fresh link.
     """
 
     sta: Path
@@ -257,6 +197,8 @@ class PulseAnalyzer:
     clock: str
     work: Path
     cases: tuple[tuple[str, int], ...] = ()
+    children: ChildClocks | None = None
+    child_constraints: str = ""
 
     def measure(self, slews: tuple[float, ...]) -> tuple[list[float], list[float]]:
         """Measure minimum input pulse widths.
@@ -315,25 +257,35 @@ class PulseAnalyzer:
             identifier(self.top),
             file(self.spef) if self.spef is not None else None,
         )
-        link += sta.cases(self.cases)
+        link += "\nset_cmd_units -time ns -capacitance pF\n"
+        link += sta.cases(self.cases) + "\n" + self.child_constraints
+        macros = self.children.instances if self.children else ()
+        probe = _ClockProbe.setup + ClockChecks.macro_pins(macros) + _ClockProbe.script
         port = identifier(self.clock, bus=True)
         rows: list[_Row] = []
         insertions: list[_Row] = []
+        children: list[_Row] = []
         latency: _Tree = {mode: {"rise": [], "fall": []} for mode in ("min", "max")}
         results: dict[str, list[float]] = {"high": [], "low": []}
         for index, slew in enumerate(slews):
             setup = f"set port {{{port}}}\nset slew {float(slew)}\nset check_width {int(pulse)}"
-            script = link + "\n" + setup + "\n" + _ClockProbe.script
+            script = link + "\n" + setup + "\n" + probe
             report = sta.run(script)
             (self.work / f"pulse_{index}.log").write_text(report)
             if self.spef is not None:
                 nodes = set(re.findall(r"^NODE (.+)$", report, re.MULTILINE))
                 missing = (unannotated(report) & nodes) - ideal_drivers
                 if missing:
-                    raise ValueError(f"SPEF missing clock drivers {sorted(missing)[:5]}")
+                    examples = sorted(missing)[:10]
+                    raise ValueError(
+                        f"SPEF missing clock drivers on {port} ({len(missing)} total): {examples}"
+                    )
             sinks = _sinks(report)
+            endpoints = sinks
+            if self.children is not None:
+                endpoints = self.children.combine(report, sinks, slew, children)
             if tree:
-                for mode, edge, delay, pin in _insertions(sinks):
+                for mode, edge, delay, pin in _insertions(endpoints):
                     latency[mode][edge].append(delay)
                     insertions.append(
                         dict(
@@ -351,6 +303,15 @@ class PulseAnalyzer:
                     witness = worst[level]
                     values.append(max(0.0, witness.required_ns))
                     rows.append(dict(input_slew_ns=slew, pins=count, **asdict(witness)))
+        if children:
+            _csv(self.work / "children.csv", children)
+            missing_tree = {r["pin"] for r in children if r["model"] == "boundary_only"}
+            if tree and missing_tree:
+                print(
+                    f"{port}  {len(missing_tree)} child clock pin(s) lack internal latency "
+                    f"tables. Insertion stops at those pins. See child_clocks_{port}.csv.",
+                    flush=True,
+                )
         if pulse:
             _csv(self.work / "witnesses.csv", rows)
         if tree:

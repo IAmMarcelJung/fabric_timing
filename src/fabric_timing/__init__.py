@@ -6,11 +6,13 @@ populate the same Model used by the Liberty and SDC writers.
 """
 
 from fabric_timing.characterizer import Characterizer
+from fabric_timing.configuration.macro_view import Macro
 from fabric_timing.configuration.register_cell import RegisterCell
 from fabric_timing.configuration.route_settings import Sampling
 from fabric_timing.configuration.selection_policy import Coverage, EndpointPolicy
 from fabric_timing.configuration.settings import Corner, Fabric, Grid, Project
 from fabric_timing.domain.interface import Model, Pin
+from fabric_timing.hierarchical.parent_provider import Hierarchical
 from fabric_timing.measurement.context import Context, Provider
 from fabric_timing.programmable.endpoint_graph import EndpointGraph, Endpoints
 from fabric_timing.programmable.fixture_writer import FixtureWriter
@@ -32,6 +34,8 @@ __all__ = [
     "Fabric",
     "FixtureWriter",
     "Grid",
+    "Hierarchical",
+    "Macro",
     "Model",
     "Pin",
     "Project",

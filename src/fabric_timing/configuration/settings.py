@@ -16,6 +16,7 @@ from pathlib import Path
 from fabric_timing.configuration.case_analysis import CaseAnalysis
 from fabric_timing.configuration.fabric_spec import Fabric as Fabric
 from fabric_timing.configuration.inputs import file, identifier, optional_path, resolve_sta
+from fabric_timing.configuration.macro_view import Macro, validate_macros
 from fabric_timing.configuration.route_settings import Sampling
 
 
@@ -89,6 +90,8 @@ class Corner:
         Top-level parasitics overriding the fabric default.
     tile_spefs : dict of str to Path, optional
         Parasitic overrides keyed by tile type.
+    macros : dict of str to Macro, optional
+        Child timing views keyed by literal instance path in the linked parent.
     """
 
     name: str
@@ -97,6 +100,7 @@ class Corner:
     aliases: tuple[str, ...] = ()
     spef: Path | None = None
     tile_spefs: dict[str, Path] = field(default_factory=dict)
+    macros: dict[str, Macro] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         """Resolve input files and protect reserved output directories."""
@@ -112,6 +116,8 @@ class Corner:
         if self.spef is not None:
             object.__setattr__(self, "spef", file(self.spef))
         object.__setattr__(self, "tile_spefs", {k: file(v) for k, v in self.tile_spefs.items()})
+        validate_macros(self.macros, self.libraries)
+        object.__setattr__(self, "macros", dict(self.macros))
 
 
 @dataclass(frozen=True)
@@ -134,8 +140,9 @@ class Project:
         Reference clock period in ns.
     pulse : bool, optional
         Measure minimum high and low clock pulse widths.
-    clock_tree : bool, optional
-        Include clock insertion delay tables.
+    clock_tree : bool or None, optional
+        Include clock insertion delay tables. By default enable them for
+        parents with hard macros and omit them for other projects.
     instance_variable : str, optional
         Tcl variable selecting the macro instance.
     mapping_variable : str, optional
@@ -157,7 +164,7 @@ class Project:
     max_transition_ns: float = 0.8
     period_ns: float = 20.0
     pulse: bool = True
-    clock_tree: bool = False
+    clock_tree: bool | None = None
     instance_variable: str = "FABRIC_INSTANCE"
     mapping_variable: str = "FABRIC_CORNER_MAP"
     mode: str | None = None
@@ -175,6 +182,8 @@ class Project:
                 raise ValueError("A named mode requires static assignments")
         if not os.access(self.sta, os.X_OK):
             raise ValueError("OpenSTA is not executable")
+        if self.clock_tree is None:
+            object.__setattr__(self, "clock_tree", bool(self.corners and self.corners[0].macros))
         if any(type(x) is not bool for x in (self.pulse, self.clock_tree, self.use_spef)):
             raise ValueError("pulse, clock_tree and use_spef must be boolean")
         if not self.use_spef:
@@ -193,10 +202,16 @@ class Project:
                 raise ValueError("Use structural timing for case analysis or a configured netlist")
         if not self.corners:
             raise ValueError("No corners")
+        children = {name: m.cell for name, m in self.corners[0].macros.items()}
+        if children or self.fabric.resets or self.fabric.feedthroughs:
+            if self.fabric.source is not None or self.sampling:
+                raise ValueError("Macros, reset checks and feedthroughs require structural timing")
         if not all(math.isfinite(x) and x > 0 for x in (self.max_transition_ns, self.period_ns)):
             raise ValueError("Invalid period or maximum transition")
         seen: set[str] = set()
         for corner in self.corners:
+            if {n: m.cell for n, m in corner.macros.items()} != children:
+                raise ValueError(f"Inconsistent child macro instances or cells in {corner.name}")
             keys = {x.lower() for x in (corner.name, *corner.aliases)}
             if keys & seen:
                 raise ValueError(f"Ambiguous corner aliases {keys & seen}")
@@ -284,6 +299,10 @@ class Project:
                 libraries=tuple(root / x for x in view.pop("libraries")),
                 spef=optional_path(root, view.pop("spef", None)),
                 tile_spefs={k: root / v for k, v in view.pop("tile_spefs", {}).items()},
+                macros={
+                    instance: Macro.from_dict(data, root)
+                    for instance, data in view.pop("macros", {}).items()
+                },
                 **view,
             )
             for name, view in obj.pop("corners").items()

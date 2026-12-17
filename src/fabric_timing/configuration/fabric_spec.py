@@ -48,6 +48,10 @@ class Fabric:
         Extraction name for discovered tiles. Defaults to nom. None skips RC.
     require_tile_spef : bool, optional
         Reject missing SPEFs during discovery, e.g. for a physical release.
+    resets : dict of str to str, optional
+        Asynchronous inputs and their deasserting edge, rise or fall.
+    feedthroughs : bool, optional
+        Measure active combinational data paths between input and output ports.
     """
 
     top: str
@@ -65,6 +69,8 @@ class Fabric:
     tile_dir: InitVar[Path | None] = None
     tile_rc: InitVar[str | None] = "nom"
     require_tile_spef: InitVar[bool] = False
+    resets: dict[str, str] = field(default_factory=dict)
+    feedthroughs: bool = False
 
     def __post_init__(
         self, tile_dir: Path | None, tile_rc: str | None, require_tile_spef: bool
@@ -115,6 +121,14 @@ class Fabric:
     def _validate_pins(self) -> None:
         """Check pin roles, clock references and physical attributes."""
         CaseAnalysis.validate(self.case_analysis, self.static)
+        if type(self.feedthroughs) is not bool:
+            raise ValueError("feedthroughs must be boolean")
+        for name, edge in self.resets.items():
+            identifier(name, bus=True)
+            if edge not in ("rise", "fall"):
+                raise ValueError(f"Reset {name} needs a rise or fall deassertion edge")
+            if name in (*self.clocks, *self.static, *self.forwarded):
+                raise ValueError(f"Overlapping reset role on {name}")
         if not self.clocks or len(set(self.clocks)) != len(self.clocks):
             raise ValueError("Supply distinct clock pin names")
         if self.area is not None and (not math.isfinite(self.area) or self.area <= 0):

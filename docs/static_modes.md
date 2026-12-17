@@ -84,6 +84,6 @@ enabled = Project.load("examples/rows/rows_project.json", cases={"rst_n": 1})
 3. Check `reports/readback.txt` to confirm that OpenSTA saw the expected minimum delays. The SDC leaves the parent's controls alone. Ensure the actual hardware configuration matches the chosen model.
 4. Run `uv run pytest -q tests/integration/test_static_paths.py` to check both polarities at all three PVT corners, including the independent clock and data branches.
 
-A selected mode must still expose a valid registered boundary. If the selection enables an input-to-output combinational bypass, generation stops. A data pin that loses every timing path also needs investigation. The generator keeps these failures visible to avoid silently publishing incomplete timing.
+A selected mode must expose a valid timing boundary. If the selection enables an input-to-output combinational bypass, generation stops by default. Enable [feedthroughs](hierarchical.md#pin-roles) to measure that path in structural mode. Investigate any data pin that loses every timing path during case analysis.
 
 This mechanism applies to static **input ports** in the structural provider. The OWAS example has its own reconstructed routing model. Its internal configuration latches, configuration-write timing and bitstream decoding are outside the scope of input case analysis. See the [OWAS protocol experiment](../examples/owas/configuration/protocol_notes.md) for the separate RTL check.
