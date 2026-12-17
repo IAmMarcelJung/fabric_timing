@@ -64,7 +64,7 @@ def test_original_spef_checksums() -> None:
         assert hashlib.sha256(gzip.decompress(data)).hexdigest() == digest, path
 
 
-@pytest.mark.parametrize("name", ["array", "rows", "selectable", "programmable", "owas"])
+@pytest.mark.parametrize("name", ["array", "rows", "selectable", "programmable", "local", "owas"])
 def test_inputs_are_local(name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Resolve each project from an unrelated working directory without STA."""
     monkeypatch.chdir(tmp_path)

@@ -309,9 +309,12 @@ class Writer:
         prefix = folder / f"{self.model.name}_interface"
         lib = "\n".join(self._lib()) + "\n"
         sdc = minima(self.project, self.model, self.corner)
-        if self.project.sampling is not None:
+        scope = self.model.details.get("endpoint_coverage")
+        if self.project.sampling is not None or isinstance(scope, dict):
             # Keep the scope visible even if the two timing files travel alone.
             note = "Sampled registered paths only. Combinational bypasses are excluded."
+            if isinstance(scope, dict) and scope.get("mode") == "local":
+                note += " Local placement required. See the coverage.json.gz report."
             lib = f"/* {note} */\n{lib}"
             sdc = f"# {note}\n{sdc}"
         prefix.with_suffix(".lib").write_text(lib)

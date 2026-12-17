@@ -109,6 +109,48 @@ class TestSampledTiming:
                         else:
                             assert actual[metric][row] == pytest.approx(values, abs=1e-5)
 
+    def test_missing_driver_only_spef(self, tmp_path: Path) -> None:
+        """Allow an unextracted inverter output only while it has no receiver."""
+        folder = Workspace.examples / "array"
+        base = Project.load(folder / "array_project.json")
+        row = tmp_path / "row.v"
+        spef = tmp_path / "row.spef"
+        # Retain the inverter input as a physical load on the register clock.
+        # The extractor omits the dangling output wire on all three rows.
+        rc = (folder / "row.spef").read_text()
+        rc = rc.replace("*I ff:CLK I", "*I ff:CLK I\n*I extra:A I")
+        spef.write_text(rc.replace("2 ff:CLK *2:1 5", "2 ff:CLK *2:1 5\n3 extra:A *2:1 5"))
+        original = (folder / "row.v").read_text()
+        stub = original.replace(
+            "endmodule", "wire stub;\nsg13cmos5l_inv_1 extra (.A(ci), .Y(stub));\nendmodule"
+        )
+        row.write_text(stub)
+        project = replace(
+            base,
+            fabric=replace(base.fabric, tiles={"row": (row, spef)}),
+            grid=Grid((0, 0.25), (0, 0.25), (0, 0.02)),
+            clock_tree=True,
+            sampling=Sampling(RegisterCell("sg13cmos5l_dfrbpq_1"), ties={"RESET_B": 1}),
+        )
+        release = Characterizer(project, jobs=2).generate(tmp_path / "stub")
+        details = json.loads((release / "manifest.json").read_text())["views"]["typ"]["details"]
+        expected = ["row0__stub", "row1__stub", "row2__stub"]
+        assert details["driver_only_ideal_nets"] == expected
+        assert details["selected_ideal_nets"] == expected
+
+        # Leaving the output open must give the same insertion and data tables.
+        row.write_text(stub.replace("wire stub;\n", "").replace(".Y(stub)", ".Y()"))
+        reference = Characterizer(project, jobs=2).generate(tmp_path / "open")
+        measured = record(release, "typ")["pins"]
+        assert measured["clk"]["tree"] is not None
+        assert measured == record(reference, "typ")["pins"]
+
+        row.write_text(
+            stub.replace("endmodule", "sg13cmos5l_inv_1 sink (.A(stub), .Y());\nendmodule")
+        )
+        with pytest.raises(ValueError, match=r"Missing selected SPEF net row[0-2]__stub\b"):
+            Characterizer(project, jobs=2).generate(tmp_path / "loaded")
+
     def test_eighteen_buffered_clocks(self, tmp_path: Path) -> None:
         """Exercise all 18 non-inverting tree groups including zero-gate data paths."""
         names = [f"lane_{i}" for i in range(18)]

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Self
 
 from fabric_timing.tiles.tile_connectivity import TileConnectivity
+from fabric_timing.tiles.tile_metadata import TileMetadata
 from fabric_timing.tiles.verilog_parser import read_module
 
 
@@ -234,6 +235,42 @@ class Assembly:
             Flat Verilog, optional merged SPEF and terminals confined to
             omitted views for auditing a partially extracted design.
         """
+        flat, spef, model = self._assemble(work)
+        return flat, spef, model.ideal_terminals()
+
+    def build_with_metadata(
+        self, directory: Path
+    ) -> tuple[Path, Path | None, frozenset[str], TileMetadata]:
+        """Build the normal timing views and preserve their original ownership.
+
+        Parameters
+        ----------
+        directory : Path
+            Destination for the flattened inputs.
+
+        Returns
+        -------
+        tuple
+            Flat Verilog, optional merged SPEF, ideal terminals as in
+            build_with_coverage, and tile ownership for the same assembly.
+        """
+        flat, spef, model = self._assemble(directory)
+        return flat, spef, model.ideal_terminals(), model.metadata()
+
+    def _assemble(self, work: Path) -> tuple[Path, Path | None, TileConnectivity]:
+        """Write the selected physical views using one shared name allocation.
+
+        Parameters
+        ----------
+        work : Path
+            Destination directory distinct from the original views.
+
+        Returns
+        -------
+        tuple
+            Netlist path, optional SPEF path and the linked design for
+            deriving coverage and ownership before discarding the graph.
+        """
         work = work.resolve()
         work.mkdir(parents=True, exist_ok=True)
         flat = work / "flat.v"
@@ -254,6 +291,6 @@ class Assembly:
         model = TileConnectivity(self)
         model.write_netlist(flat)
         if not any(model.fragments.values()):
-            return flat, None, frozenset()
+            return flat, None, model
         model.write_spef(merged)
-        return flat, merged, model.ideal_terminals()
+        return flat, merged, model

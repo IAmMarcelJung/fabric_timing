@@ -58,6 +58,8 @@ class RouteCircuit:
         Constant values on additional inputs of an isolated register.
     area : float or None, optional
         Physical area in square micrometers.
+    local : bool, optional
+        Restrict the early search to each pin's allowed register set.
     """
 
     top: str
@@ -77,6 +79,7 @@ class RouteCircuit:
     input_caps: Mapping[str, float]
     ties: dict[str, int] = field(default_factory=dict)
     area: float | None = None
+    local: bool = False
     programmable: dict[str, str] = field(init=False)
     domains: dict[str, tuple[str, ...]] = field(init=False)
 

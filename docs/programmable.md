@@ -72,12 +72,129 @@ without a reset. Use JSON or Python for other pin names.
    design. Margins default to zero. Set a per-corner allowance only if
    justified by validation of that design.
 
+## Choose late samples
+
+The generic sampler follows the shortest gate sequence to each chosen
+register. It keeps one predecessor per net. Increasing `paths_per_pin`
+can add different registers but does not enumerate alternative paths to
+the same register or establish an upper bound.
+
+Set these optional keys under `sampling.endpoints`. They affect ports
+with multiple reachable registers. A single physical endpoint retains
+its original treatment even on a different tile type.
+
+| Setting | Meaning |
+|---|---|
+| `eligible_tile_types` | List of register tile module names to sample. Empty accepts all. The eligible set must still represent every clock permitted by the coverage policy. |
+| `prefer_distinct_tiles` | Among endpoints tied at the same gate depth, prefer a tile instance not yet selected for that pin. The default is false. |
+| `exclude_capture_nets` | Avoid named internal nets when selecting input-to-register paths. This leaves launch samples and the independent minimum search unchanged. |
+
+For example, `["logic:*_EN", "logic:*_SR"]` matches local control nets
+inside instances of module `logic`. An unqualified pattern also matches
+flat net names. Only `*` and `?` are wildcards. Brackets in `enable[2]`
+select the literal bus bit. Check the names in your mapped view.
+Anonymous recovered nets need an explicit correspondence to the original
+roles. An unmatched pattern, unknown type, missing owner or excluded
+clock with no remaining sample fails the run. The tool never silently
+substitutes an unrequested register type.
+
+Tile identity comes from the assembly's instance and alias maps. No
+flattened-name prefix is required. Flat designs without tile metadata
+can still use ordinary sampling and unqualified net patterns. For an
+external graph, pass `TileMetadata` to `RouteSelector(settings, metadata)`
+and call `select(graph, found)` with the result of `graph.discover`.
+The selector returns the allowed candidate sets, sampled routes, fixed
+pins and an audit report. For custom measurement providers, carry those
+candidates into `RouteCircuit` and set `local=True` for local scopes.
+
+## Limit placement explicitly
+
+The default `sampling.coverage.mode` is `all_reachable`. Each reachable
+physical clock gets a sample even when all row clocks share a parent.
+This preserves the parent arrival at the actual macro clock pin. The
+full search still includes registers excluded by sampling preferences.
+
+Use `local` only when user designs restrict their first capture register
+and last launch register to a declared area. The [local project](../examples/local/local_project.json)
+has two north tiles, one south tile and a boundary at row zero. Run
+
+~~~bash
+uv run fabric-timing examples/local/local_project.json -o out/local
+gzip -dc out/local/reports/typ/coverage.json.gz | python -m json.tool
+~~~
+
+Both data pins can physically reach both clocks. Local coverage retains
+only `north` for their data arcs. OpenSTA verifies two output minimum
+assignments. Both clock insertion tables remain available to parent CTS.
+Remove `sampling.coverage` to restore the four assignments. Use a new
+output directory for every run. Equivalent Python settings are
+
+~~~python
+from fabric_timing import Coverage, EndpointPolicy, RegisterCell, Sampling
+
+sampling = Sampling(
+    register=RegisterCell("sg13cmos5l_dfrbpq_1"),
+    ties={"RESET_B": 1},
+    endpoints=EndpointPolicy(eligible_tile_types=("row",), prefer_distinct_tiles=True),
+    coverage=Coverage(
+        mode="local",
+        max_row_distance=1,
+        max_column_distance=1,
+        tile_coordinates={"left": (0, 0), "right": (1, 0), "far": (1, 4)},
+        pin_coordinates={"d": (0, 0), "q": (1, 0)},
+    ),
+)
+~~~
+
+Coordinates are `[column, row]` in tile units. At least one distance
+limit is required. Both limits are inclusive and an omitted axis is
+unrestricted. With `max_row_distance` set to zero, only the anchor row
+is allowed. One way to read coordinates for many instances is
+`"coordinate_pattern": "X(?P<x>[0-9]+)Y(?P<y>[0-9]+)"`. Explicit
+`tile_coordinates` entries override the expression. A port with one
+tile contact inherits its position. Use `pin_coordinates` for ambiguous
+or missing contacts and for the actual contact of a multi-row tile.
+Use physical register locations appropriate to the tile granularity.
+A single coordinate per tile cannot distinguish two register locations
+within a supertile.
+
+The optional `allowed_tile_types` under `coverage` restricts **legal
+placement** in addition to distance. It can remove early paths and entire
+pin/clock pairs. This differs from `eligible_tile_types` which only
+selects representative samples. A region with no legal register for a
+programmable pin is rejected. Local mode keeps original singleton pins,
+clock trees, physical loads and interconnect. The early search starts with
+the permitted register set for each pin and clock. Pins with identical
+sets share that work. A large number of distinct regions can increase
+runtime.
+
+A region constrains endpoints only. Wires can leave the region or take a
+longer detour. The generator does not place user logic, constrain a router
+or verify the actual design. Use the structural flow without `sampling`
+for a configured netlist or a known [static mode](static_modes.md).
+Check routed paths against the assumed placements and timing separately.
+
+## Missing SPEF records on internal outputs
+
+An extractor can omit an unloaded cell output, for example the unused
+output of an inverter that loads a clock. The sampled flow accepts a
+missing record when the entire flattened net has exactly one cell output,
+no receivers and no macro port. The inverter's input capacitance still
+loads the clock. A supplied SPEF record is used whenever present.
+
+For each corner, `views.<corner>.details.selected_ideal_nets` in
+`manifest.json` lists all selected nets modeled with ideal wires.
+`driver_only_ideal_nets` is the subset that meets the unloaded-output
+rule. Do not add these counts together. A wired net in a supplied view
+still requires extraction. Intentionally omitted views keep their
+[ideal-wire behavior](tiles.md#connectivity-and-rc).
+
 ## Inspect coverage before use
 
 The tool follows combinational connectivity up to the first register
 on each side. It samples distinct nearby endpoints in order of gate
 count. The default target is two per pin, with at least one route for
-every reachable clock even if that exceeds the target. A pin wired directly
+every clock in the declared scope even if that exceeds the target. A pin wired directly
 to one register is measured with its actual interconnect on the boundary.
 It needs no estimate for unseen mux choices. Multiple paths to the same
 register can have different delays, so a unique endpoint alone does not
@@ -101,11 +218,22 @@ For each corner inspect the following files under `reports/<corner>/`.
 
 | Report | What to check |
 |---|---|
+| `coverage.json.gz` | Placement assumptions, resolved exclusions, retained and dropped clocks, allowed registers and sampled endpoints for every data port |
 | `selection.json.gz` | First reachable registers, their clock roots and fixed pin connections |
 | `route_paths.json.gz` | Sampled pins, registers and ordered gate connections, excluding fixed wires |
 | `register_latencies.csv.gz` | Measured clock arrival and slew at each register |
 | `minimum_paths.csv.gz` | Registers limiting hold or earliest output arrival |
 | `model.json.gz` | Per-clock tables and details of exclusions and ideal wires |
+
+In a local run `selection.json.gz` retains the complete physical candidates.
+In `coverage.json.gz`, `allowed_indices` for restricted pins uses the same
+zero-based index into sorted register names. `register_clocks` in the
+selection file supplies the names. `register_tiles` and
+`resolved_tile_coordinates` trace a chosen register back to its tile
+and position when those maps were requested. The manifest includes per-corner counts
+under `details.endpoint_coverage`. Both count fields for pin/clock pairs
+refer only to multi-register ports. Inspect `minimum_paths.csv.gz` for
+the limiting early registers even when selected late paths look plausible.
 
 The late tables apply to sampled paths. The minimum search includes
 unsampled mux choices and retains the stricter result. Structural

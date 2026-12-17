@@ -1,0 +1,29 @@
+{
+  "fabric": {
+    "top": "region",
+    "netlist": "local.v",
+    "clocks": ["north", "south"],
+    "static": ["choose", "distant"],
+    "tiles": {"row": {"netlist": "../array/row.v"}}
+  },
+  "sampling": {
+    "register": {"name": "sg13cmos5l_dfrbpq_1"},
+    "ties": {"RESET_B": 1},
+    "endpoints": {
+      "eligible_tile_types": ["row"],
+      "prefer_distinct_tiles": true
+    },
+    "coverage": {
+      "mode": "local",
+      "max_row_distance": 1,
+      "max_column_distance": 1,
+      "tile_coordinates": {"left": [0, 0], "right": [1, 0], "far": [1, 4]},
+      "pin_coordinates": {"d": [0, 0], "q": [1, 0]}
+    }
+  },
+  "clock_tree": true,
+  "grid": {"clock": [0, 0.25, 0.8], "data": [0, 0.25], "loads": [0, 0.02]},
+  "corners": {
+    "typ": {"libraries": ["../libraries/sg13cmos5l_stdcell_typ_1p20V_25C.lib"]}
+  }
+}

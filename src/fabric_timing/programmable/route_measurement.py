@@ -32,10 +32,42 @@ class RouteMeasurement:
         """
         self.design = circuit
 
+    def _groups(self, root: str) -> dict[tuple[str, ...], list[str]]:
+        """Group pins that may share a minimum search for one clock.
+
+        Parameters
+        ----------
+        root : str
+            Physical clock input driving the candidate registers.
+
+        Returns
+        -------
+        dict
+            Register seeds mapped to the pins that use exactly that set.
+        """
+        design = self.design
+        targets = [pin for pin in design.programmable if root in design.domains[pin]]
+        if not targets:
+            return {}
+        clocks = design.register_clocks
+        if not design.local:
+            # With unrestricted placement the graph itself resolves reachability.
+            return {tuple(ff for ff, clock in clocks.items() if clock == root): targets}
+
+        groups: dict[tuple[str, ...], list[str]] = {}
+        for pin in targets:
+            # Combining different sets could let a remote register on the same
+            # clock determine this pin's hold requirement or early arrival.
+            allowed = tuple(sorted(ff for ff in design.candidates[pin] if clocks[ff] == root))
+            if not allowed:
+                raise ValueError(f"No local register for {pin} on {root}")
+            groups.setdefault(allowed, []).append(pin)
+        return groups
+
     def _bounds(
         self, context: Context, registers: list[RegisterClocks]
     ) -> tuple[dict[str, list[Bounds]], int]:
-        """Trace minimum paths separately for each reachable root.
+        """Trace minimum paths for each reachable root and placement scope.
 
         Parameters
         ----------
@@ -53,14 +85,16 @@ class RouteMeasurement:
         search = MinimumSearch(design, context.corner.libraries, design.register)
         results = {}
         for root in context.project.fabric.clocks:
-            targets = [pin for pin in design.programmable if root in design.domains[pin]]
-            if not targets:
+            groups = self._groups(root)
+            if not groups:
                 continue
-            group = [ff for ff, clock in design.register_clocks.items() if clock == root]
-            results[root] = [
-                search.evaluate({ff: sample[ff] for ff in group}, pins=targets)
-                for sample in registers
-            ]
+            # Restrict only the seeds. All physical receiver loads and all
+            # data arcs, including shortcuts omitted from samples, still apply.
+            rows: list[Bounds] = [{} for _ in registers]
+            for group, targets in groups.items():
+                for row, sample in zip(rows, registers, strict=True):
+                    row.update(search.evaluate({ff: sample[ff] for ff in group}, pins=targets))
+            results[root] = rows
         return results, search.arc_count
 
     def measure(self, context: Context) -> Model:

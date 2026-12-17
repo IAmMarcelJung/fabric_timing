@@ -162,7 +162,9 @@ class NearbySearch:
         previous: dict[str, Edge] = {}
         layer = [] if capture and pin in self.blocked else [pin]
         while layer:
-            hits = [ff for net in layer for ff in targets.get(net, ())]
+            # The index is shared across ports. A local region can exclude
+            # even a closer register on the same clock as an allowed one.
+            hits = [ff for net in layer for ff in targets.get(net, ()) if ff in allowed]
             if hits:
                 self._choose(hits, chosen, missing, limit)
             if len(chosen) == limit:

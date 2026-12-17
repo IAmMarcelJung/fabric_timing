@@ -8,6 +8,7 @@ populate the same Model used by the Liberty and SDC writers.
 from fabric_timing.characterizer import Characterizer
 from fabric_timing.configuration.register_cell import RegisterCell
 from fabric_timing.configuration.route_settings import Sampling
+from fabric_timing.configuration.selection_policy import Coverage, EndpointPolicy
 from fabric_timing.configuration.settings import Corner, Fabric, Grid, Project
 from fabric_timing.domain.interface import Model, Pin
 from fabric_timing.measurement.context import Context, Provider
@@ -16,13 +17,16 @@ from fabric_timing.programmable.fixture_writer import FixtureWriter
 from fabric_timing.programmable.mapped_routes import ProgrammableProvider
 from fabric_timing.programmable.route_circuit import RouteCircuit
 from fabric_timing.programmable.route_measurement import RouteMeasurement
-from fabric_timing.tiles import Assembly, Tile
+from fabric_timing.programmable.route_selection import RouteSelection, RouteSelector
+from fabric_timing.tiles import Assembly, Tile, TileMetadata
 
 __all__ = [
     "Assembly",
     "Characterizer",
     "Context",
     "Corner",
+    "Coverage",
+    "EndpointPolicy",
     "EndpointGraph",
     "Endpoints",
     "Fabric",
@@ -36,6 +40,9 @@ __all__ = [
     "RegisterCell",
     "RouteCircuit",
     "RouteMeasurement",
+    "RouteSelection",
+    "RouteSelector",
     "Sampling",
     "Tile",
+    "TileMetadata",
 ]

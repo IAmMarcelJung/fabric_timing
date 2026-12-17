@@ -56,6 +56,8 @@ Characterizer(project).generate("out/sampled")
 
 The example needs only a mapped netlist and one of the shared libraries. The package discovers the endpoints, chooses paths and writes the supporting reports. You can optionally supply tile netlists and original SPEFs. Check the actual routes of each placed design before relying on sampled timing.
 
+For configurable endpoint filters, see [choose late samples](docs/programmable.md#choose-late-samples). Only use [local coverage](docs/programmable.md#limit-placement-explicitly) when the user design can enforce the declared region. Check `reports/<corner>/coverage.json.gz` for excluded clock inputs and register choices. For the historical OWAS experiment, [compare the two selection policies](docs/owas.md#compare-endpoint-selection).
+
 ## Choose the available parasitics
 
 Use the original, matching extractions. The generic flow leaves source files unchanged. It never applies an example's clock correction to a different design.
@@ -74,6 +76,7 @@ Missing optional RC means **ideal wires**, retaining cell delays and receiver lo
 ~~~bash
 uv run fabric-timing examples/rows/rows_project.json -o out/rows
 uv run fabric-timing examples/programmable/programmable_project.json -o out/programmable
+uv run fabric-timing examples/local/local_project.json -o out/local
 uv run fabric-timing examples/selectable/selectable_project.json --mode buffered_clock -o out/my-clock
 uv run fabric-timing examples/owas/owas_project.json --adapter examples/owas -j 6 -o out/owas
 ~~~
@@ -86,6 +89,7 @@ Omitting `-c` selects every JSON corner. Each point starts a fresh process. `-j`
 | [rows](examples/rows/rows_project.json) | Two independent clock roots, a forwarded clock, an inverted input data path and a static reset | Per-clock arcs and internal clock latency tables in three PVT views |
 | [selectable](examples/selectable/selectable_project.json) | Independent clock and data muxes on one register | Setup, hold and clock insertion as the selected paths change |
 | [programmable](examples/programmable/programmable_project.json) | Two register clocks and a possible combinational bypass | Automatic endpoint selection, separate clock arcs and excluded outputs |
+| [local](examples/local/local_project.json) | Three register tiles sharing two clocks | [Limit placement](docs/programmable.md#limit-placement-explicitly), inspect dropped data relationships and keep both clock trees |
 | [OWAS](examples/owas/owas_project.json) | Original nominal tile SPEFs, recovered gate connectivity and selected physical routes | Revision 3, 2,979 registers, 895 programmable routes, 166 tiles |
 
 The installed wheel contains only [fabric_timing](src/fabric_timing/). The [OWAS adapter and inputs](docs/owas.md) are an example of a layout-specific provider. See [input sources and checksums](examples/input_sources.md) for provenance and the optional configuration test.
@@ -136,7 +140,7 @@ Use one of the JSON examples as a starting point. Supply physical quantities in 
 | `corners.<name>.spef`, `tile_spefs` | Override parent RC or a map of per-type SPEF paths for a particular view |
 | `corners.<name>.margin_ns` | Explicit data allowance. Defaults to zero. Added to setup, hold and late delay, subtracted from early delay. |
 | `grid.clock`, `grid.data`, `grid.loads` | Independent increasing axes starting at zero, with at least two points each |
-| [`sampling`](docs/programmable.md) | Optional first-register route sampling. Specify the register type, pin roles, control ties and target path count. |
+| [`sampling`](docs/programmable.md) | Optional first-register route sampling. Specify the register type, pin roles, control ties and target path count. `sampling.endpoints` chooses late samples. `sampling.coverage` defaults to all reachable registers. |
 | `period_ns`, `max_transition_ns` | Reference period for timing queries and the electrical target for every pin |
 | `pulse` | Defaults to true. Characterizes high and low checks per input clock. Requires local pulse constraints. |
 | `clock_tree` | Defaults to false. Use `--clock-tree` with JSON or a direct netlist to emit per-input insertion tables and a post-CTS report. |

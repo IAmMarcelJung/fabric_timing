@@ -12,18 +12,21 @@ from typing import ClassVar
 
 from fabric_timing.configuration.fabric_spec import Fabric
 from fabric_timing.configuration.route_settings import Sampling
+from fabric_timing.configuration.selection_policy import EndpointPolicy
 from fabric_timing.domain.interface import Model
 from fabric_timing.export.artifacts import compressed_report
 from fabric_timing.measurement.context import Context
 from fabric_timing.measurement.physical_inputs import PhysicalInputs
-from fabric_timing.programmable.endpoint_graph import EndpointGraph, Endpoints
+from fabric_timing.programmable.endpoint_graph import EndpointGraph
 from fabric_timing.programmable.fixture_writer import FixtureWriter
 from fabric_timing.programmable.liberty_tables import read_pins
 from fabric_timing.programmable.route_circuit import Cells, RouteCircuit
 from fabric_timing.programmable.route_measurement import RouteMeasurement
+from fabric_timing.programmable.route_selection import RouteSelection, RouteSelector
 from fabric_timing.programmable.route_wires import RouteWire
 from fabric_timing.tiles.parasitic_network import Fragment, header
 from fabric_timing.tiles.spef_parser import read_spef
+from fabric_timing.tiles.tile_metadata import TileMetadata
 from fabric_timing.tiles.verilog_parser import Module, read_module
 
 
@@ -104,8 +107,8 @@ class ProgrammableProvider:
         self.settings = settings
 
     def _circuit(
-        self, context: Context, module: Module, rc: dict[str, Fragment]
-    ) -> tuple[RouteCircuit, Endpoints]:
+        self, context: Context, module: Module, rc: dict[str, Fragment], metadata: TileMetadata
+    ) -> tuple[RouteCircuit, RouteSelection]:
         """Trace register endpoints and sample paths without reading a route cache.
 
         Parameters
@@ -116,6 +119,8 @@ class ProgrammableProvider:
             Assembled netlist with scalar leaf pins.
         rc : dict
             Extracted nets by name.
+        metadata : TileMetadata
+            Physical identities retained during tile assembly.
 
         Returns
         -------
@@ -142,12 +147,7 @@ class ProgrammableProvider:
         )
         if found.forwarded_clocks != fabric.forwarded:
             raise ValueError("Forwarded clock source disagrees with connectivity")
-        # A unique endpoint can still hide several mux paths. Only a bare
-        # wire to one register is safe to measure as fixed data. This keeps
-        # measured RC and avoids a graph-wide hold bound on a known path.
-        samples = graph.nearby(found, self.settings.paths_per_pin, include_direct=True)
-        direct = {r["pin"]: r["ff"] for r in samples if not r["steps"] and r["pin"] in found.direct}
-        routes = [r for r in samples if r["pin"] not in direct]
+        selection = RouteSelector(self.settings, metadata).select(graph, found)
         receiver: defaultdict[str, float] = defaultdict(float)
         for kind, nets in cells.values():
             for pin, net in nets.items():
@@ -167,17 +167,18 @@ class ProgrammableProvider:
             register=reg,
             register_clocks=found.register_clocks,
             forwarded=found.forwarded_clocks,
-            selected=found.clock_nets | direct.keys(),
-            direct=direct,
-            candidates=found.candidates,
-            routes=routes,
+            selected=found.clock_nets | selection.direct.keys(),
+            direct=selection.direct,
+            candidates=selection.candidates,
+            local=self.settings.coverage.mode == "local",
+            routes=selection.routes,
             receiver_cap=receiver,
             input_caps=caps,
             ties=self.settings.ties,
             area=fabric.area,
         )
         circuit.check_routes()
-        return circuit, found
+        return circuit, selection
 
     def measure(self, context: Context) -> Model:
         """Run registered timing and report the scope of each sampled view.
@@ -200,22 +201,36 @@ class ProgrammableProvider:
         physical = PhysicalInputs.resolve(fabric, context.corner)
         # Also assemble single-level flat designs to resolve aliases and use
         # the same terminal names for extracted and deliberately ideal wires.
-        netlist, spef, ideal = physical.assembly.build_with_coverage(context.work / "mapped")
+        assembly = physical.assembly
+        if self.settings.coverage.mode == "local" or self.settings.endpoints != EndpointPolicy():
+            netlist, spef, ideal, metadata = assembly.build_with_metadata(context.work / "mapped")
+        else:
+            netlist, spef, ideal = assembly.build_with_coverage(context.work / "mapped")
+            metadata = TileMetadata()
         module = read_module(netlist, fabric.top)
         fragments = {frag.name: frag for frag in read_spef(spef, fabric.top)}
-        circuit, found = self._circuit(context, module, fragments)
+        circuit, selection = self._circuit(context, module, fragments, metadata)
+        found = selection.found
+        del metadata
+        if circuit.local:
+            print(
+                f"{context.corner.name}  local placement required. "
+                f"Excluded {selection.summary['excluded_pin_clock_pairs']} pin/clock pairs. "
+                "Check coverage.json.gz before integration.",
+                flush=True,
+            )
         missing = circuit.nets - fragments.keys()
-        if spef and missing:
-            self._check_missing(circuit, missing, ideal)
+        driver_only = self._check_missing(circuit, missing, ideal, spef_supplied=spef is not None)
         print(
             f"{context.corner.name}  sampled registered paths only. "
             f"{len(found.feedthroughs)} possible bypass outputs excluded. "
-            f"{len(missing)} selected nets use ideal wires.",
+            f"{len(missing)} selected nets use ideal wires, including "
+            f"{len(driver_only)} driver-only nets.",
             flush=True,
         )
         trees = {net: RouteWire(net, fragments.get(net)) for net in circuit.nets}
         FixtureWriter(circuit, trees, header(fabric.top)).write(context.work)
-        self._reports(context.reports, circuit, found)
+        self._reports(context.reports, selection)
         model = RouteMeasurement(circuit).measure(context)
         model.details.update(
             inputs_sha256=physical.hashes(),
@@ -223,7 +238,9 @@ class ProgrammableProvider:
             mode="sampled registered paths only",
             excluded_feedthrough_outputs=sorted(found.feedthroughs),
             selected_ideal_nets=sorted(missing),
+            driver_only_ideal_nets=sorted(driver_only),
             paths_per_pin=self.settings.paths_per_pin,
+            endpoint_coverage=selection.summary,
             register_cell=self.settings.register.name,
             register_ties=self.settings.ties,
             tile_types=len(fabric.tiles),
@@ -231,8 +248,14 @@ class ProgrammableProvider:
         return model
 
     @staticmethod
-    def _check_missing(circuit: RouteCircuit, missing: set[str], ideal: frozenset[str]) -> None:
-        """Accept omitted levels without masking holes in a supplied extraction.
+    def _check_missing(
+        circuit: RouteCircuit,
+        missing: set[str],
+        ideal: frozenset[str],
+        *,
+        spef_supplied: bool = True,
+    ) -> set[str]:
+        """Identify unloaded internal outputs and validate missing SPEF records.
 
         Parameters
         ----------
@@ -242,34 +265,59 @@ class ProgrammableProvider:
             Required nets with no SPEF records.
         ideal : frozenset
             Terminals entirely in unextracted views.
+        spef_supplied : bool, optional
+            Require records on wired nets when extraction is available.
+
+        Returns
+        -------
+        set of str
+            Missing internal nets with a single cell output and no receivers.
         """
-        for inst, (_, pins) in circuit.cells.items():
+        if not missing:
+            return set()
+        # Count all cell pins before applying exemptions. A load outside a
+        # sampled path still prevents its driver from being classified as open.
+        terminals: defaultdict[str, list[str]] = defaultdict(list)
+        for kind, pins in circuit.cells.values():
             for pin, net in pins.items():
-                if net in missing and f"{inst}/{pin}" not in ideal:
-                    raise ValueError(f"Missing selected SPEF net {net} at {inst}/{pin}")
+                if net in missing:
+                    terminals[net].append(circuit.meta[kind][pin][0])
+        driver_only = {
+            net
+            for net, roles in terminals.items()
+            if roles == ["output"] and net not in circuit.pins
+        }
+        required = missing - driver_only
+        if spef_supplied and required:
+            for inst, (_, pins) in circuit.cells.items():
+                for pin, net in pins.items():
+                    if net in required and f"{inst}/{pin}" not in ideal:
+                        raise ValueError(f"Missing selected SPEF net {net} at {inst}/{pin}")
+        return driver_only
 
     @staticmethod
-    def _reports(directory: Path, circuit: RouteCircuit, found: Endpoints) -> None:
+    def _reports(directory: Path, selection: RouteSelection) -> None:
         """Keep enough evidence to audit the sampled route identities.
 
         Parameters
         ----------
         directory : Path
             Reports for this corner.
-        circuit : RouteCircuit
-            Model with the route order used by the fixtures.
-        found : Endpoints
-            Selected endpoint and register clock relationships.
+        selection : RouteSelection
+            Physical and effective endpoint sets and ordered sampled routes.
         """
+        found = selection.found
+        with compressed_report(directory / "coverage.json.gz") as out:
+            json.dump(selection.report(), out, sort_keys=True)
         with compressed_report(directory / "selection.json.gz") as out:
             json.dump(
                 {
                     **found.selection(),
                     "register_clocks": found.register_clocks,
-                    "fixed_pins": circuit.direct,
+                    "fixed_pins": selection.direct,
                 },
                 out,
                 sort_keys=True,
             )
         with compressed_report(directory / "route_paths.json.gz") as out:
-            json.dump(circuit.routes, out, sort_keys=True)
+            json.dump(selection.routes, out, sort_keys=True)

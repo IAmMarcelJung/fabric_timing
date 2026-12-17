@@ -111,6 +111,60 @@ selects chains from the supplied netlist and requires no saved route file.
 It cannot reconstruct the historical R2 timing witnesses or prove that
 a given chain is sensitizable.
 
+## Compare endpoint selection
+
+The [endpoint study](../examples/owas/validation/check_endpoint_policy.py)
+uses the bundled recovered wiring and calls the generic `RouteSelector`.
+It resolves 16 local enable and synchronous reset nets per FLUT tile from
+the labels of this specific recovery. The control identities, tile names
+and diagnostic pin locations live in the example. No external tile-name
+file is needed. From the project root, choose a new route directory and run
+
+~~~bash
+uv run python -m examples.owas.validation.check_endpoint_policy \
+    --report out/study.json --routes-dir out/samples
+~~~
+
+This graph-only comparison does not call OpenSTA. `out/study.json`
+includes changed chains, guessed anchors and historical endpoint losses.
+The two saved single-clock samples can be measured on the same extracted
+design. To generate typical views with OpenSTA, run
+
+~~~bash
+uv run python - <<'PY'
+from dataclasses import replace
+from pathlib import Path
+from examples.owas import Provider
+from fabric_timing import Characterizer, Project
+
+p = Project.load("examples/owas/owas_project.json")
+for label in ("default", "filtered"):
+    routes = Path("out/samples", label + ".json.gz").resolve()
+    fabric = replace(p.fabric, source={**p.fabric.source, "routes": routes})
+    model = Characterizer(replace(p, fabric=fabric), Provider(), jobs=4)
+    model.generate(Path("out") / label, corners=("typ",))
+PY
+~~~
+
+Both trials use 648 nearby chains. The normal OWAS release retains its
+895 historical chains. On the recovered b907341 netlist the default
+selector matched 398 nearby pin/register pairs and 337 gate sequences.
+FLUT eligibility, tile diversity and capture exclusions matched all 648
+pairs and 636 sequences. Equal-depth traversal can choose a different
+sequence to the same register. The 247 minimum-only chains in the
+original release can also affect late timing.
+
+The 18-row experiment splits the common root at the 18 physical drivers
+in memory. It retains the old data wiring and uses illustrative pin
+locations derived partly from the old routes. It measures **connectivity
+only**. It cannot characterize the physical no-halo build. An inclusive
+two-row and two-column radius with FLUT-only placement excludes 46
+historical minimum endpoints. The same distance rule with all tile
+types retains those endpoints, but excludes 24 nearby ones. Both runs
+retain all historical nearby pin/clock pairs. This shows why checking
+clock coverage alone can miss a change in endpoint coverage. Neither
+placement rule is a default or a validated restriction on user designs.
+
 ## Inspecting the extracted designs
 
 To retain the physical fixtures for inspection, call the example input

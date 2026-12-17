@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, TypeAlias
 
 from fabric_timing.tiles.rc_stitching import Stitcher
 from fabric_timing.tiles.spef_parser import read_spef
+from fabric_timing.tiles.tile_metadata import TileMetadata
 from fabric_timing.tiles.verilog_parser import Module, escaped, read_module
 
 if TYPE_CHECKING:
@@ -312,6 +313,35 @@ class TileConnectivity:
                         pins.append(f".{escaped(pin)}({expr})")
                 print(f"  {escaped(cell.kind)} {label} (" + ", ".join(pins) + ");", file=stream)
             print("endmodule", file=stream)
+
+    def metadata(self) -> TileMetadata:
+        """Recover tile ownership from the identifiers allocated by write_netlist.
+
+        Returns
+        -------
+        TileMetadata
+            Original tile contacts and local names mapped to the flat view.
+        """
+        if len(self.modules) == 1:
+            return TileMetadata()
+        # Reuse the tuple keys for internal wires. Aliases, including bonded
+        # ports, are stored separately and must resolve to the same flat name.
+        local = {key: flat for key, flat in self.nets.items() if key[0]}
+        for key in self.links:
+            if key[0] and not self._constant(key):
+                root = self._root(key)
+                local[key] = root[1] if self._constant(root) else self.nets[root]
+        contacts: defaultdict[str, set[str]] = defaultdict(set)
+        for key in self.bonds:
+            net = local[key]
+            if net in self.external:
+                contacts[net].add(key[0])
+        return TileMetadata(
+            cell_owners={name: owner for (owner, _), name in self.cells.items() if owner},
+            tile_types={owner: module.name for owner, module in self.modules.items() if owner},
+            local_nets=local,
+            port_owners={pin: tuple(sorted(owners)) for pin, owners in contacts.items()},
+        )
 
     def ideal_terminals(self) -> frozenset[str]:
         """Identify flattened pins on wires wholly inside omitted RC views.
