@@ -159,12 +159,17 @@ class NearbySearch:
             raise ValueError(f"{pin}: no eligible register in clock domains {sorted(unreachable)}")
         limit = max(len(missing), min(self.count, len(allowed)))
         chosen: list[str] = []
-        previous: dict[str, Edge] = {}
-        layer = [] if capture and pin in self.blocked else [pin]
+        # Mark exclusions and the origin as visited up front. Every arc in a
+        # wide routing layer then needs just one membership check, even in a loop.
+        previous: dict[str, Edge | None] = dict.fromkeys(self.blocked) if capture else {}
+        layer = [] if pin in previous else [pin]
+        previous[pin] = None
+        terminals = targets.keys()
         while layer:
-            # The index is shared across ports. A local region can exclude
-            # even a closer register on the same clock as an allowed one.
-            hits = [ff for net in layer for ff in targets.get(net, ()) if ff in allowed]
+            # Usually few nets in a layer terminate at a register. Intersect
+            # only for the hits, which _choose sorts before breaking ties.
+            # Keep the original traversal order for equal-length paths.
+            hits = [ff for net in terminals & layer for ff in targets[net] if ff in allowed]
             if hits:
                 self._choose(hits, chosen, missing, limit)
             if len(chosen) == limit:
@@ -173,7 +178,7 @@ class NearbySearch:
             for net in layer:
                 for edge in graph.get(net, ()):
                     other = edge.after if capture else edge.before
-                    if other == pin or other in previous or (capture and other in self.blocked):
+                    if other in previous:
                         continue
                     previous[other] = edge
                     following.append(other)
@@ -182,7 +187,9 @@ class NearbySearch:
             raise ValueError(f"{pin}: exclusions block clock domains {sorted(missing)}")
         return [self._route(pin, ff, capture, previous) for ff in chosen]
 
-    def _route(self, pin: str, ff: str, capture: bool, previous: Mapping[str, Edge]) -> Route:
+    def _route(
+        self, pin: str, ff: str, capture: bool, previous: Mapping[str, Edge | None]
+    ) -> Route:
         """Walk toward the port and emit steps in physical signal-flow order.
 
         Parameters
@@ -194,7 +201,8 @@ class NearbySearch:
         capture : bool
             Whether traversal started from an input port.
         previous : mapping
-            First edge used to reach each visited net from the port.
+            First edge used to reach each net. The origin and blocked nets
+            have no predecessor.
 
         Returns
         -------
@@ -206,6 +214,7 @@ class NearbySearch:
         steps: list[Step] = []
         while net != pin:
             edge = previous[net]
+            assert edge is not None, "A selected path cannot cross a blocked net"
             steps.append(
                 Step(
                     instance=edge.instance,

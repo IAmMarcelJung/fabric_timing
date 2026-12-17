@@ -155,16 +155,28 @@ foreach name $forwarded {
             Timing and transition in ns keyed by pin, clock, edge and min/max mode.
         """
         result: Sample = {}
-        pattern = r"^TIMING (\S+) (\S+) (\w+) (\w+) (\S+) (\S+)$"
+        # A literal prefix skips the expanded path bodies between markers.
+        # No link diagnostics are required before the first timing result.
+        if raw.startswith("TIMING "):
+            raw = "\n" + raw
+        pattern = r"\nTIMING (\S+) (\S+) (\w+) (\w+) (\S+) (\S+)$"
         for pin, clock, edge, mode, value, slew in re.findall(pattern, raw, re.MULTILINE):
             result[pin, clock, edge, mode] = float(value), float(slew)
         for block in raw.split("\nFORWARD ")[1:]:
-            pin, edge, mode = block.splitlines()[0].split()
-            match = re.search(r"(\S+) +\S+ +(\S+) ([\^v]) (\S+) \(out\)", block)
+            lines = block.splitlines()
+            pin, edge, mode = lines[0].split()
+            # Only output rows can match. Avoid retrying the column pattern
+            # at every character of separator lines and hierarchical names.
+            match = None
+            for line in lines:
+                if " (out)" in line:
+                    match = re.search(r"(\S+) +\S+ +(\S+) ([\^v]) (\S+) \(out\)", line)
+                    if match:
+                        break
             if not match or match[4] != pin or match[3] != ("^" if edge == "rise" else "v"):
                 raise ValueError(f"Missing positive-unate forwarded clock at {pin}")
             clock = fabric.forwarded[pin]
-            if not re.search(rf"[\^v] {re.escape(clock)} \(in\)", block):
+            if f"^ {clock} (in)" not in block and f"v {clock} (in)" not in block:
                 raise ValueError(f"Forwarded clock {pin} has the wrong source")
             delay = float(match[2]) - (period / 2 if edge == "fall" else 0)
             result[pin, clock, edge, mode] = delay, float(match[1])

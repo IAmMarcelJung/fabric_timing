@@ -207,6 +207,23 @@ loads on its nets. Output loads must be independent. If a sampled path
 passes through another macro output, the tool rejects it because the
 other output's external load would also affect the delay.
 
+For the isolated routes, each grid point starts a fresh OpenSTA process.
+The tool loads the netlist and SPEF once and sets both the early and late
+clock latency and slew before requesting any paths. Copies of the same
+physical register share a clock definition. Two different registers keep
+separate definitions even when they share a row or a clock input.
+
+| Path | Min check | Max check |
+|---|---|---|
+| Input to register | Hold with the late capture clock | Setup with the early capture clock |
+| Register to output | Early arrival with the early launch clock | Late arrival with the late launch clock |
+
+The tool checks the reported clock arrival and slew on every path. It
+also checks that both modes report both external edges for each route.
+The data and load settings stay fixed throughout the process. Each worker
+buffers the report for both modes. For large route sets, reduce `-j` to
+limit the number of reports held in memory at once.
+
 For each clock and data edge, setup and late output timing use the
 largest measured requirement or delay across the samples. For hold and
 early output timing, the tool compares the sampled result with the

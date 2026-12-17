@@ -10,6 +10,7 @@ import heapq
 import re
 from collections import defaultdict
 from collections.abc import Collection, Iterable, Iterator, Mapping
+from dataclasses import dataclass
 from math import inf, isfinite
 from pathlib import Path
 from typing import Protocol, TypeAlias
@@ -20,7 +21,6 @@ from fabric_timing.programmable.delay_tables import RegisterTables, read_nldm
 
 # Polarity expansion keeps rise and fall arcs distinct on each electrical net.
 Node: TypeAlias = tuple[str, int]
-Graph: TypeAlias = defaultdict[Node, list[tuple[Node, float]]]
 Seed: TypeAlias = tuple[Node, float, str]
 PinEdge: TypeAlias = tuple[str, str]
 Bound: TypeAlias = tuple[float, str]
@@ -28,6 +28,69 @@ Bounds: TypeAlias = dict[PinEdge, Bound]
 Connections: TypeAlias = Mapping[str, str]
 RegisterTimes: TypeAlias = tuple[float, float, float, float]
 RegisterClocks: TypeAlias = dict[str, RegisterTimes]
+
+
+@dataclass(slots=True, eq=False)
+class Graph(Mapping[Node, list[tuple[Node, float]]]):
+    """Expose named neighbors for inspection while storing integer edges.
+
+    The read-only mapping returns a fresh list for an existing node and
+    raises KeyError for a missing node. Searches use the indexed edges
+    directly, so a net name never needs hashing in the inner loop.
+
+    Attributes
+    ----------
+    names : list of str
+        Net names in lexical order, shared by both traversal directions.
+    indices : dict
+        Rising and falling vertex numbers for each net.
+    edges : defaultdict
+        Neighbor numbers and delays in ns, in original arc order.
+    """
+
+    names: list[str]
+    indices: dict[str, tuple[int, int]]
+    edges: defaultdict[int, list[tuple[int, float]]]
+
+    def __len__(self) -> int:
+        """Count nodes with outgoing edges.
+
+        Returns
+        -------
+        int
+            Number of keys in this direction.
+        """
+        return len(self.edges)
+
+    def __iter__(self) -> Iterator[Node]:
+        """Visit named nodes in insertion order.
+
+        Yields
+        ------
+        Node
+            Source net and polarity for each adjacency list.
+        """
+        for vertex in self.edges:
+            yield self.names[vertex // 2], vertex % 2
+
+    def __getitem__(self, node: Node) -> list[tuple[Node, float]]:
+        """Decode one adjacency list without copying the entire graph.
+
+        Parameters
+        ----------
+        node : Node
+            Source net and transition polarity.
+
+        Returns
+        -------
+        list
+            Named adjacent nodes and propagation delays in ns.
+        """
+        name, edge = node
+        pair = self.indices.get(name)
+        if pair is None or edge not in (0, 1) or pair[edge] not in self.edges:
+            raise KeyError(node)
+        return [((self.names[i // 2], i % 2), delay) for i, delay in self.edges[pair[edge]]]
 
 
 class SearchGraph(Protocol):
@@ -93,7 +156,8 @@ class MinimumSearch:
     loads : defaultdict[Node, float]
         Minimum receiver capacitances in pF without wire or external load credit.
     forward, backward : Graph
-        Propagation edges in launch and capture search order, with delays in ns.
+        Read-only mappings from each net and polarity to its neighbors in
+        launch or capture search order. Edge delays are in ns.
     arc_count : int
         Number of directed propagation edges after polarity expansion.
     """
@@ -128,27 +192,38 @@ class MinimumSearch:
         used = {cell for cell, _ in build.cells.values()} - ignored
         caps, arcs, self.holds, self.launches = read_nldm(library, used, register_cell)
         self.loads = defaultdict(float)
+        names = set(build.programmable)
         for cell, nets in build.cells.values():
             if cell in ignored:
                 continue
+            names.update(nets.values())
             for pin, (rise, fall) in caps[cell].items():
                 if pin in nets and _signal(nets[pin]):
                     self.loads[nets[pin], 0] += rise
                     self.loads[nets[pin], 1] += fall
-        self.forward = defaultdict(list)
-        self.backward = defaultdict(list)
+        # Equal-cost paths are resolved by (net name, polarity). Numbering
+        # rise and fall consecutively in lexical order preserves that tie-break.
+        ordered = sorted(names)
+        del names
+        indices = {net: (2 * i, 2 * i + 1) for i, net in enumerate(ordered)}
+        self.forward = Graph(ordered, indices, defaultdict(list))
+        self.backward = Graph(ordered, indices, defaultdict(list))
         for cell, nets in build.cells.values():
             if cell in ignored:
                 continue
             for (source_pin, source_edge, sink_pin, sink_edge), tables in arcs[cell].items():
                 if not _signal(nets.get(source_pin, "")) or not _signal(nets.get(sink_pin, "")):
                     continue
-                source = (nets[source_pin], source_edge)
-                sink = (nets[sink_pin], sink_edge)
-                delay = min(table.bound(self.loads[sink])[0] for table in tables)
-                self.forward[source].append((sink, delay))
-                self.backward[sink].append((source, delay))
-        self.arc_count = sum(map(len, self.forward.values()))
+                source = indices[nets[source_pin]][source_edge]
+                sink = indices[nets[sink_pin]][sink_edge]
+                load = self.loads[nets[sink_pin], sink_edge]
+                if len(tables) == 1:
+                    delay = tables[0].bound(load)[0]
+                else:
+                    delay = min(table.bound(load)[0] for table in tables)
+                self.forward.edges[source].append((sink, delay))
+                self.backward.edges[sink].append((source, delay))
+        self.arc_count = sum(map(len, self.forward.edges.values()))
 
     def _validate(self) -> None:
         """Reject ambiguous pin roles and incomplete register inventories."""
@@ -194,38 +269,37 @@ class MinimumSearch:
         minimum remains final even with cyclic mux connectivity.
         """
         pending = {
-            (pin, edge)
+            graph.indices[pin][edge]: (pin, edge)
             for pin in targets
             if self.build.programmable[pin] == direction
             for edge in (0, 1)
         }
-        distance: dict[Node, float] = {}
-        origin: dict[Node, str] = {}
-        queue: list[tuple[float, Node]] = []
-        for node, value, ff in seeds:
+        # Local queries may reach very few nets. Keep distances sparse and
+        # carry the limiting register on the queue instead of in a second map.
+        distance: dict[int, float] = {}
+        queue: list[tuple[float, int, str]] = []
+        for (net, polarity), value, ff in seeds:
+            node = graph.indices[net][polarity]
             if value < distance.get(node, inf):
                 distance[node] = value
-                origin[node] = ff
-                heapq.heappush(queue, (value, node))
+                heapq.heappush(queue, (value, node, ff))
         while pending and queue:
-            cost, here = heapq.heappop(queue)
+            cost, here, ff = heapq.heappop(queue)
             if cost != distance[here]:
                 continue
             if here in pending:
-                pending.remove(here)
-                pin, edge = here
+                pin, edge = pending.pop(here)
                 yield (
                     (pin, Polarity.names[edge]),
-                    (-cost if direction == "input" else cost, origin[here]),
+                    (-cost if direction == "input" else cost, ff),
                 )
-            for neighbor, delay in graph.get(here, ()):
+            for neighbor, delay in graph.edges.get(here, ()):
                 candidate = cost + delay
                 if candidate < distance.get(neighbor, inf):
                     distance[neighbor] = candidate
-                    origin[neighbor] = origin[here]
-                    heapq.heappush(queue, (candidate, neighbor))
+                    heapq.heappush(queue, (candidate, neighbor, ff))
         if pending:
-            raise ValueError(f"No first register found for {sorted(pending)[:4]}")
+            raise ValueError(f"No first register found for {sorted(pending.values())[:4]}")
 
     def evaluate(
         self, regs: Mapping[str, RegisterTimes], *, pins: Collection[str] | None = None

@@ -14,6 +14,36 @@ from pathlib import Path
 from fabric_timing.configuration.inputs import identifier
 
 
+def _diagnostic(text: str, *, allow_warnings: bool) -> str | None:
+    """Find the first OpenSTA error, giving errors priority over warnings.
+
+    Parameters
+    ----------
+    text : str
+        OpenSTA output with normalized newlines.
+    allow_warnings : bool
+        Ignore warning lines when the caller expects them.
+
+    Returns
+    -------
+    str or None
+        A complete diagnostic line without its newline, if present.
+    """
+    patterns = [r"(?:Error|Fatal|\[ERROR).*"]
+    if not allow_warnings:
+        patterns.append(r"(?:Warning|\[WARNING).*")
+    for pattern in patterns:
+        # A literal newline lets the regex engine skip to line boundaries in
+        # long path reports. Only the first line has no preceding newline.
+        first = re.match(pattern, text)
+        if first:
+            return first[0]
+        later = re.search(rf"\n({pattern})", text)
+        if later:
+            return later[1]
+    return None
+
+
 @dataclass(frozen=True)
 class Sta:
     """Run local timing jobs and retain failed commands for diagnosis.
@@ -67,12 +97,10 @@ class Sta:
             check=False,
         )
         text = result.stdout
-        error = re.search(r"^(Error|Fatal|\[ERROR).*", text, re.MULTILINE)
-        if not allow_warnings:
-            error = error or re.search(r"^(Warning|\[WARNING).*", text, re.MULTILINE)
+        error = _diagnostic(text, allow_warnings=allow_warnings)
         if result.returncode or error or "__FABRIC_TIMING_DONE__" not in text:
             script.with_suffix(".log").write_text(text)
-            raise RuntimeError(f"OpenSTA failed at {script}\n{error[0] if error else text[-500:]}")
+            raise RuntimeError(f"OpenSTA failed at {script}\n{error or text[-500:]}")
         script.unlink()
         return text
 

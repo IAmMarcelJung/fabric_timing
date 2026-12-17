@@ -151,13 +151,14 @@ class RouteMeasurement:
                     flush=True,
                 )
                 tasks = {
-                    (i, j, mm): pool.submit(routes.measure, registers[i], mm, slew, load)
+                    (i, j): pool.submit(routes.measure, registers[i], slew, load)
                     for i, j, _, slew, load in points
-                    for mm in ("min", "max")
                 }
                 # The search uses the complete graph, including unsampled mux inputs.
                 bounds, arcs = self._bounds(context, registers)
-                paths = {k: f.result() for k, f in tasks.items()}
+                for (i, j), task in tasks.items():
+                    for mode, measurements in task.result().items():
+                        paths[i, j, mode] = measurements
         self._reports(context, registers, bounds)
         TableReduction(design, samples, paths, bounds, corner.margin_ns).populate(model)
         model.details.update(

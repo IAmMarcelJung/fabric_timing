@@ -210,6 +210,46 @@ def test_independent_clock_groups_share_receiver_loads(tmp_path: Path) -> None:
     assert two["o", "fall"][1] == "right"
 
 
+def test_tied_witnesses_are_repeatable_across_scopes(tmp_path: Path) -> None:
+    """Resolve equal arrivals by net and edge, including a tie on a shared seed."""
+    graph = Circuit()
+    # Insert the lexically later net first. Both mux inputs have identical
+    # delay surfaces and fanout, so their net names break the launch tie.
+    graph.ffs["left"]["OUT"] = "z"
+    graph.ffs["right"]["OUT"] = "a"
+    graph.cells["select"][1].update(A="z", B="a")
+    search = MinimumSearch(graph, Library.write(tmp_path), graph.register)
+    tied = dict.fromkeys(("right", "left"), graph.registers["left"])
+    first = search.evaluate(tied)
+    for edge in ("rise", "fall"):
+        assert first["o", edge][1] == "right"
+        # Both registers capture the same net. The first seed in lexical
+        # register order wins, independent of the supplied clock dict order.
+        assert first["i", edge][1] == "left"
+    assert search.evaluate({"left": tied["left"]}, pins=["o"])["o", "rise"][1] == "left"
+    assert search.evaluate({"right": tied["right"]}, pins=["i"])["i", "rise"][1] == "right"
+    assert search.evaluate(tied) == first
+
+
+def test_named_graph_inspection_and_unreachable_ports(tmp_path: Path) -> None:
+    """Keep numeric vertex IDs private to timing and diagnostics in net names."""
+    graph = Circuit()
+    graph.programmable["unused"] = "output"
+    search = MinimumSearch(graph, Library.write(tmp_path), graph.register)
+    assert len(search.forward) == 6
+    assert list(search.forward)[:2] == [("i", 0), ("i", 1)]
+    neighbors = search.backward["o", 1]
+    assert neighbors == [(("q1", 1), 0.12), (("q2", 1), 0.12)]
+    neighbors.clear()
+    assert len(search.backward["o", 1]) == 2
+    with pytest.raises(KeyError):
+        _ = search.forward["unused", 0]
+    with pytest.raises(ValueError) as error:
+        search.evaluate(graph.registers)
+    assert str(error.value) == "No first register found for [('unused', 0), ('unused', 1)]"
+    assert search.evaluate(graph.registers, pins={"o"})["o", "rise"][1] == "left"
+
+
 @pytest.mark.parametrize(
     "sense,rise,fall", [("negative_unate", 1.20, 1.21), ("non_unate", 1.21, 1.21)]
 )

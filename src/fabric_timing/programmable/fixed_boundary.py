@@ -50,9 +50,13 @@ def forwarded(text: str, period: float) -> ForwardedClocks:
         Mode and polarity specific delay and slew pairs, in ns.
     """
     clocks: ForwardedClocks = {}
-    for m in re.finditer(r"^CLOCK (\S+) (min|max) (rise|fall)\n(.*? \(out\))", text, re.M | re.S):
+    # A literal line prefix lets the regex engine skip unrelated path bodies.
+    # Also accept a standalone clock report with a marker on its first line.
+    if text.startswith("CLOCK "):
+        text = "\n" + text
+    for m in re.finditer(r"\nCLOCK (\S+) (min|max) (rise|fall)\n(.*? \(out\))", text, re.S):
         p, mm, edge, body = m.groups()
-        slew, _, arrival, transition, pin, _ = body.splitlines()[-1].split()
+        slew, _, arrival, transition, pin, _ = body.rsplit("\n", 1)[-1].split()
         if p != pin or transition != ("^" if edge == "rise" else "v"):
             raise ValueError(f"Expected a non-inverting clock path to {p}")
         clocks.setdefault(p, {})[mm + "_" + edge] = [
@@ -229,11 +233,16 @@ class Boundary:
                 if role and role[0] == "output" and pins.get(pin) not in self.build.selected:
                     continue
             raise ValueError(f"Unannotated retained driver: {driver}")
+        # Match literal row prefixes instead of trying a multiline anchor at
+        # each character of the expanded path reports. The annotation header
+        # normally comes first, but a marker in column one is also valid.
+        if report.startswith(("FF ", "DATA ")):
+            report = "\n" + report
         reg = self.build.register
         registers: RegisterClocks = {
             name: (float(early), float(late), float(early_slew), float(late_slew))
             for name, early, late, early_slew, late_slew in re.findall(
-                rf"^FF (\S+)/{re.escape(reg.clock)} (\S+) (\S+) (\S+) (\S+)$", report, re.MULTILINE
+                rf"\nFF (\S+)/{re.escape(reg.clock)} (\S+) (\S+) (\S+) (\S+)$", report, re.MULTILINE
             )
         }
         clocks = forwarded(report, self.period)
@@ -244,17 +253,19 @@ class Boundary:
         if set(self.build.forwarded) != clocks.keys() or any(len(v) != 4 for v in clocks.values()):
             raise ValueError("Incomplete forwarded clocks")
         data: DataSamples = {}
-        for port, mode, value in re.findall(r"^DATA (\S+) (\w+) (\S+)$", report, re.MULTILINE):
+        for port, mode, value in re.findall(r"\nDATA (\S+) (\w+) (\S+)$", report, re.MULTILINE):
             quantity = float(value)
             # With zero I/O delay, setup slack includes one period. Hold uses zero.
             if self.build.data[port] == "input":
                 quantity = (self.period if mode.startswith("max") else 0.0) - quantity
             data.setdefault(port, {})[mode] = quantity
-        for line in report.splitlines():
-            if line.endswith(" (out)"):
-                slew, _, _, edge, pin, _ = line.split()
-                if pin in data:
-                    data[pin]["slew_" + ("rise" if edge == "^" else "fall")] = float(slew)
+        # Read only output rows. Splitting every clock and data path into
+        # Python strings costs much more than locating these sparse suffixes.
+        for marker in re.finditer(r" \(out\)$", report, re.MULTILINE):
+            start = report.rfind("\n", 0, marker.start()) + 1
+            slew, _, _, edge, pin, _ = report[start : marker.end()].split()
+            if pin in data:
+                data[pin]["slew_" + ("rise" if edge == "^" else "fall")] = float(slew)
         if data.keys() != self.build.direct.keys() or any(
             len(quantity) != (4 if self.build.data[port] == "input" else 6)
             for port, quantity in data.items()
