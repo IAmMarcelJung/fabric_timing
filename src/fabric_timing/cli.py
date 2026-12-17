@@ -301,7 +301,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "-c", "--corner", action="append", dest="corners", help="Select a view, repeat for more"
     )
-    parser.add_argument("-j", "--jobs", type=int, default=4, help="Parallel sweep workers")
+    parser.add_argument(
+        "-j", "--jobs", type=int, default=4, help="Parallel sweep workers and search processes"
+    )
     parser.add_argument(
         "--mode", action="append", help="Select one named static configuration from the project"
     )

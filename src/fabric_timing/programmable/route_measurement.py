@@ -1,7 +1,12 @@
 """Measure isolated data chains with clocks propagated through the actual network."""
 
 import csv
-from concurrent.futures import ThreadPoolExecutor
+import gc
+import multiprocessing
+import threading
+from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
+from contextlib import ExitStack
+from typing import ClassVar, TypeAlias
 
 from fabric_timing.domain.interface import Model, Pin
 from fabric_timing.export.artifacts import compressed_report
@@ -11,6 +16,85 @@ from fabric_timing.programmable.isolated_routes import RouteSweep
 from fabric_timing.programmable.minimum_search import Bounds, MinimumSearch, RegisterClocks
 from fabric_timing.programmable.route_circuit import RouteCircuit
 from fabric_timing.programmable.table_reduction import TableReduction
+
+# Clock root, register seeds and the pins that use exactly that set.
+Scope: TypeAlias = tuple[str, tuple[str, ...], list[str]]
+
+
+class _SearchWorker:
+    """Keep one inherited copy of the minimum-search graph in each worker process."""
+
+    search: ClassVar[MinimumSearch]
+
+    @staticmethod
+    def bind(search: MinimumSearch) -> None:
+        """Store the graph inherited through fork for later queries.
+
+        Parameters
+        ----------
+        search : MinimumSearch
+            Graph built once in the parent process.
+        """
+        _SearchWorker.search = search
+
+    @staticmethod
+    def ready() -> None:
+        """Do nothing, so that a first task starts all forked workers."""
+
+    @staticmethod
+    def start(search: MinimumSearch, workers: int) -> ProcessPoolExecutor:
+        """Fork workers holding the graph before the caller starts any thread.
+
+        Parameters
+        ----------
+        search : MinimumSearch
+            Graph built once in the parent process.
+        workers : int
+            Number of worker processes.
+
+        Returns
+        -------
+        ProcessPoolExecutor
+            Running workers. A worker that dies fails every pending query.
+        """
+        if threading.active_count() > 1:
+            raise RuntimeError("Search workers must fork before any other thread starts")
+        # Keep the workers' collector off the inherited graph to preserve shared pages.
+        gc.freeze()
+        try:
+            pool = ProcessPoolExecutor(
+                workers,
+                mp_context=multiprocessing.get_context("fork"),
+                initializer=_SearchWorker.bind,
+                initargs=(search,),
+            )
+            try:
+                # With fork, the first task starts every worker, before the pool's own thread.
+                pool.submit(_SearchWorker.ready).result()
+            except BaseException:
+                pool.shutdown(cancel_futures=True)
+                raise
+        finally:
+            gc.unfreeze()
+        return pool
+
+    @staticmethod
+    def evaluate(regs: RegisterClocks, pins: list[str]) -> Bounds:
+        """Bound one clock group at one clock transition.
+
+        Parameters
+        ----------
+        regs : dict
+            Clock arrival and slew of every register in the group.
+        pins : list of str
+            Programmable pins reaching the group.
+
+        Returns
+        -------
+        Bounds
+            Hold and minimum launch witnesses for the group.
+        """
+        return _SearchWorker.search.evaluate(regs, pins=pins)
 
 
 class RouteMeasurement:
@@ -64,38 +148,68 @@ class RouteMeasurement:
             groups.setdefault(allowed, []).append(pin)
         return groups
 
-    def _bounds(
-        self, context: Context, registers: list[RegisterClocks]
-    ) -> tuple[dict[str, list[Bounds]], int]:
-        """Trace minimum paths for each reachable root and placement scope.
+    def _scopes(self, context: Context) -> list[Scope]:
+        """List each clock root's placement groups in the order the bounds merge.
 
         Parameters
         ----------
         context : Context
-            Cell libraries and clock list for this corner.
+            Project with the ordered clock list.
+
+        Returns
+        -------
+        list
+            Root, register seeds and the pins that use exactly that set.
+        """
+        return [
+            (root, group, targets)
+            for root in context.project.fabric.clocks
+            for group, targets in self._groups(root).items()
+        ]
+
+    @staticmethod
+    def _bounds(
+        searches: ProcessPoolExecutor,
+        scopes: list[Scope],
+        registers: list[RegisterClocks],
+    ) -> dict[str, list[Bounds]]:
+        """Trace minimum paths for each reachable root and placement scope in worker processes.
+
+        Parameters
+        ----------
+        searches : ProcessPoolExecutor
+            Workers holding the shared graph.
+        scopes : list
+            Root, register seeds and the pins that use exactly that set.
         registers : list
             Measured arrival and slew pairs by clock transition.
 
         Returns
         -------
-        tuple
-            Per-source bounds and number of edges in the shared graph.
+        dict
+            Per-source bounds in clock order.
         """
-        design = self.design
-        search = MinimumSearch(design, context.corner.libraries, design.register)
-        results = {}
-        for root in context.project.fabric.clocks:
-            groups = self._groups(root)
-            if not groups:
-                continue
-            # Restrict only the seeds. All physical receiver loads and all
-            # data arcs, including shortcuts omitted from samples, still apply.
-            rows: list[Bounds] = [{} for _ in registers]
-            for group, targets in groups.items():
-                for row, sample in zip(rows, registers, strict=True):
-                    row.update(search.evaluate({ff: sample[ff] for ff in group}, pins=targets))
-            results[root] = rows
-        return results, search.arc_count
+        # Restrict only the seeds. All physical receiver loads and all
+        # data arcs, including shortcuts omitted from samples, still apply.
+        jobs: list[tuple[str, list[Future[Bounds]]]] = [
+            (
+                root,
+                [
+                    searches.submit(
+                        _SearchWorker.evaluate, {ff: sample[ff] for ff in group}, targets
+                    )
+                    for sample in registers
+                ],
+            )
+            for root, group, targets in scopes
+        ]
+        results: dict[str, list[Bounds]] = {}
+        # Merge in submission order, which is the order of a serial search.
+        for root, futures in jobs:
+            rows = results.setdefault(root, [{} for _ in registers])
+            for row, job in zip(rows, futures, strict=True):
+                row.update(job.result())
+        return results
 
     def measure(self, context: Context) -> Model:
         """Measure clock insertion and direct and programmable data paths.
@@ -132,7 +246,22 @@ class RouteMeasurement:
         boundary = Boundary(design, context.sta, corner, project.period_ns)
         points = list(grid.points())
         print(f"{corner.name}  sampling {len(points)} fixed and clock points", flush=True)
-        with ThreadPoolExecutor(context.jobs) as pool:
+        with ExitStack() as stack:
+            searches = None
+            scopes: list[Scope] = []
+            arcs = 0
+            if design.routes:
+                # The search uses the complete graph, including unsampled mux inputs.
+                search = MinimumSearch(design, corner.libraries, design.register)
+                arcs = search.arc_count
+                scopes = self._scopes(context)
+                if scopes:
+                    # Fork the search workers before any measurement thread starts.
+                    workers = min(context.jobs, len(scopes) * len(grid.clock))
+                    searches = _SearchWorker.start(search, workers)
+                    # On an error, drop queued searches instead of finishing them.
+                    stack.callback(searches.shutdown, cancel_futures=True)
+            pool = stack.enter_context(ThreadPoolExecutor(context.jobs))
             jobs = {
                 (i, j): pool.submit(boundary.measure, clk, data, load, check_clocks=i == j == 0)
                 for i, j, clk, data, load in points
@@ -143,7 +272,6 @@ class RouteMeasurement:
                 raise ValueError("Unexpected dependence of register clocks on external load")
             paths = {}
             bounds: dict[str, list[Bounds]] = {}
-            arcs = 0
             if design.routes:
                 routes = RouteSweep(design, context.sta, corner, project.period_ns)
                 print(
@@ -154,8 +282,10 @@ class RouteMeasurement:
                     (i, j): pool.submit(routes.measure, registers[i], slew, load)
                     for i, j, _, slew, load in points
                 }
-                # The search uses the complete graph, including unsampled mux inputs.
-                bounds, arcs = self._bounds(context, registers)
+                if searches is not None:
+                    bounds = self._bounds(searches, scopes, registers)
+                    # Release the graph copies while the sweep continues.
+                    searches.shutdown()
                 for (i, j), task in tasks.items():
                     for mode, measurements in task.result().items():
                         paths[i, j, mode] = measurements
