@@ -20,7 +20,7 @@ from fabric_timing import (
 from fabric_timing.programmable.liberty_tables import read_pins
 from fabric_timing.programmable.minimum_search import Bounds, MinimumSearch, RegisterClocks
 from fabric_timing.programmable.route_circuit import Cells
-from fabric_timing.programmable.route_measurement import _SearchWorker
+from fabric_timing.programmable.search_workers import SearchWorkers
 from tests.support.workspace import Workspace
 
 
@@ -133,7 +133,7 @@ def _clocks() -> list[RegisterClocks]:
 def _bounds(
     measurement: RouteMeasurement, context: Context, clocks: list[RegisterClocks]
 ) -> tuple[dict[str, list[Bounds]], int]:
-    """Bound every scope in one forked search worker, as the measurement does.
+    """Bound every scope serially and in one forked worker, which must agree.
 
     Parameters
     ----------
@@ -151,8 +151,10 @@ def _bounds(
     """
     design = measurement.design
     search = MinimumSearch(design, context.corner.libraries, design.register)
-    with _SearchWorker.start(search, 1) as pool:
-        bounds = RouteMeasurement._bounds(pool, measurement._scopes(context), clocks)
+    scopes = measurement._scopes(context)
+    bounds = SearchWorkers.serial(search, scopes, clocks)
+    with SearchWorkers.start(search, 1) as pool:
+        assert SearchWorkers.parallel(pool, 1, scopes, clocks) == bounds
     return bounds, search.arc_count
 
 

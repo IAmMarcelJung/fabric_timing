@@ -224,10 +224,13 @@ The data and load settings stay fixed throughout the process. Each worker
 buffers the report for both modes. For large route sets, reduce `-j` to
 limit the number of reports held in memory at once.
 
-The minimum search runs in up to `-j` worker processes while the sweep
-continues. They are forked before the sweep starts and share the search
-graph with the main process, but each still adds memory. Fork is not
-available on Windows.
+The minimum search runs in the calling process by default.
+`--search-jobs N` above one, or `search_jobs=N` for `Characterizer`,
+forks up to N worker processes while the sweep continues. They are
+forked before the sweep starts and share the search graph with the main
+process, but each still adds memory. If fork is unavailable or unsafe,
+as on Windows and macOS, or another thread already runs, the search
+stays serial and prints why.
 
 For each clock and data edge, setup and late output timing use the
 largest measured requirement or delay across the samples. For hold and
