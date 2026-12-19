@@ -40,6 +40,7 @@ class _Starts:
 
 @pytest.mark.real
 @pytest.mark.skipif(not Workspace.sta.is_file(), reason="OpenSTA unavailable")
+@pytest.mark.skipif(bool(SearchWorkers.unsupported()), reason="search processes need fork")
 def test_background_thread_and_search_processes_agree(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:

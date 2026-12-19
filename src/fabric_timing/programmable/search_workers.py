@@ -4,6 +4,7 @@ import gc
 import multiprocessing
 import sys
 import threading
+import time
 from collections import deque
 from concurrent.futures import Future, ProcessPoolExecutor
 from multiprocessing.process import BaseProcess
@@ -21,6 +22,23 @@ class SearchWorkers:
     search: ClassVar[MinimumSearch | None] = None
     # Queries in flight per worker, enough to keep each busy while the oldest result merges.
     queries_per_worker: ClassVar[int] = 2
+    # Seconds terminated workers get to exit before they are killed.
+    stop_seconds: ClassVar[float] = 5.0
+
+    @staticmethod
+    def unsupported() -> str:
+        """Explain why this platform cannot fork search workers.
+
+        Returns
+        -------
+        str
+            Reason, or an empty string if the platform supports fork.
+        """
+        if "fork" not in multiprocessing.get_all_start_methods():
+            return "fork is unavailable on this platform"
+        if sys.platform == "darwin":
+            return "fork is unsafe on macOS"
+        return ""
 
     @staticmethod
     def unsafe() -> str:
@@ -31,10 +49,10 @@ class SearchWorkers:
         str
             Reason, or an empty string if fork is available and no other thread runs.
         """
-        if "fork" not in multiprocessing.get_all_start_methods():
-            return "fork is unavailable on this platform"
-        if sys.platform == "darwin":
-            return "fork is unsafe on macOS"
+        if multiprocessing.current_process().daemon:
+            return "daemon processes cannot start worker processes"
+        if reason := SearchWorkers.unsupported():
+            return reason
         if threading.active_count() > 1:
             return "other threads are running"
         return ""
@@ -133,9 +151,16 @@ class SearchWorkers:
             Child processes that existed before the pool started.
         """
         pool.shutdown(wait=False, cancel_futures=True)
-        for child in set(multiprocessing.active_children()) - before:
+        started = set(multiprocessing.active_children()) - before
+        for child in started:
             child.terminate()
-            child.join()
+        # A worker may inherit an ignored SIGTERM, so wait a bounded time, then kill it.
+        deadline = time.monotonic() + SearchWorkers.stop_seconds
+        for child in started:
+            child.join(max(0.0, deadline - time.monotonic()))
+            if child.is_alive():
+                child.kill()
+                child.join()
 
     @staticmethod
     def evaluate(regs: RegisterClocks, pins: list[str]) -> Bounds:

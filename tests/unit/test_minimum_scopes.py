@@ -133,7 +133,7 @@ def _clocks() -> list[RegisterClocks]:
 def _bounds(
     measurement: RouteMeasurement, context: Context, clocks: list[RegisterClocks]
 ) -> tuple[dict[str, list[Bounds]], int]:
-    """Bound every scope serially and in one forked worker, which must agree.
+    """Bound every scope serially and, where fork works, in one forked worker, which must agree.
 
     Parameters
     ----------
@@ -153,8 +153,9 @@ def _bounds(
     search = MinimumSearch(design, context.corner.libraries, design.register)
     scopes = measurement._scopes(context)
     bounds = SearchWorkers.serial(search, scopes, clocks)
-    with SearchWorkers.start(search, 1) as pool:
-        assert SearchWorkers.parallel(pool, 1, scopes, clocks) == bounds
+    if not SearchWorkers.unsupported():
+        with SearchWorkers.start(search, 1) as pool:
+            assert SearchWorkers.parallel(pool, 1, scopes, clocks) == bounds
     return bounds, search.arc_count
 
 

@@ -229,8 +229,9 @@ The minimum search runs in the calling process by default.
 forks up to N worker processes while the sweep continues. They are
 forked before the sweep starts and share the search graph with the main
 process, but each still adds memory. If fork is unavailable or unsafe,
-as on Windows and macOS, or another thread already runs, the search
-stays serial and prints why.
+as on Windows and macOS, another thread already runs, or the caller is a
+daemon process such as a `multiprocessing.Pool` worker, the search stays
+serial and prints why.
 
 For each clock and data edge, setup and late output timing use the
 largest measured requirement or delay across the samples. For hold and
